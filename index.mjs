@@ -204,20 +204,29 @@ async function readJsonSafe(res) {
   return { text: txt, json };
 }
 
-// sign-key 缓存（按站点 origin，30 分钟有效；并发共享一次拉取）
+// sign-key 缓存（按站点 origin + 账号 Cookie 哈希隔离，30 分钟有效；并发共享一次拉取）
+// 绝不跨账号共用 signKey，绝不共用可变的全局 headers/cookie。
 const signKeyCache = new Map();
+const signKeyInflight = new Map();
+const signKeyKeyOf = (origin, cookie) => `${origin}|${sha256Hex(String(cookie || "")).slice(0, 32)}`;
 async function getSignKey(origin, cookie, signal) {
-  const hit = signKeyCache.get(origin);
+  const ck = signKeyKeyOf(origin, cookie);
+  const hit = signKeyCache.get(ck);
   if (hit && Date.now() - hit.at < 30 * 60_000) return hit.key;
-  try {
-    const res = await httpFetch(`${origin}/chat/sign-key`, { headers: baseHeaders(origin, cookie, "/newtab"), signal, timeoutMs: 10_000 });
-    const txt = (await res.text()).trim();
-    if (res.status === 200 && txt.length >= 8 && txt.length <= 128 && !/\s/.test(txt)) {
-      signKeyCache.set(origin, { key: txt, at: Date.now() });
-      return txt;
-    }
-  } catch {}
-  return DEFAULT_SIGN_KEY;
+  if (signKeyInflight.has(ck)) return signKeyInflight.get(ck);
+  const task = (async () => {
+    try {
+      const res = await httpFetch(`${origin}/chat/sign-key`, { headers: baseHeaders(origin, cookie, "/newtab"), signal, timeoutMs: 10_000 });
+      const txt = (await res.text()).trim();
+      if (res.status === 200 && txt.length >= 8 && txt.length <= 128 && !/\s/.test(txt)) {
+        signKeyCache.set(ck, { key: txt, at: Date.now() });
+        return txt;
+      }
+    } catch {}
+    return DEFAULT_SIGN_KEY;
+  })().finally(() => { if (signKeyInflight.get(ck) === task) signKeyInflight.delete(ck); });
+  signKeyInflight.set(ck, task);
+  return task;
 }
 
 function parseModelRows(payload) {
@@ -365,19 +374,34 @@ function resolveModelName(requested, catalog) {
 }
 
 function errorResponseFromUpstream(status, bodyText, headers = {}) {
-  const lower = String(bodyText || "").toLowerCase();
+  const rawText = String(bodyText || "");
+  const isHtml = /<html|<!doctype html|cloudflare|aliyun.*captcha|<title>/i.test(rawText);
+  const isWaf = /captcha|滑块|人机验证|安全验证|access denied|forbidden.*waf|challenge-platform/i.test(rawText);
   const outHeaders = { "Content-Type": "application/json" };
+  const upstreamRa = headers?.get?.("retry-after");
   if (status === 429) {
-    outHeaders["Retry-After"] = headers.get?.("retry-after") || "60";
+    outHeaders["Retry-After"] = upstreamRa || "3600";
     outHeaders["X-Magpie-Sign-In"] = "kept";
-    return new Response(JSON.stringify({ error: { message: `Tabbit 限流/配额耗尽（429）：${String(bodyText).slice(0, 200)}`, type: "rate_limit_error", code: 429 } }), { status: 429, headers: outHeaders });
+    return new Response(JSON.stringify({ error: { message: `Tabbit 限流/配额耗尽（429）：${rawText.slice(0, 160)}`, type: "rate_limit_error", code: 429 } }), { status: 429, headers: outHeaders });
   }
-  if (status === 401 || (status === 403 && /请先登录|未登录|token.*(expired|invalid)|登录已过期|请先登陆/.test(bodyText))) {
+  // 403（风控/WAF/权限/灰度拒绝）绝不转 401，也不把正文里的“未登录”字样当凭证失效：
+  // 403 一律保号（kept）；WAF/HTML 风控页返回 503 让宿主按上游故障冷却换号。
+  if (status === 403 || status === 503 && isHtml) {
+    if (isHtml || isWaf) {
+      outHeaders["X-Magpie-Sign-In"] = "kept";
+      outHeaders["Retry-After"] = upstreamRa || "600";
+      return new Response(JSON.stringify({ error: { message: `Tabbit 上游风控/人机验证拦截（HTTP ${status}），登录态保留，请稍后或手动网页验证后再试`, type: "rate_limit_error", code: status } }), { status: 503, headers: outHeaders });
+    }
+    outHeaders["X-Magpie-Sign-In"] = "kept";
+    return new Response(JSON.stringify({ error: { message: `Tabbit 上游拒绝请求（HTTP 403，权限/风控限制，登录态保留）：${rawText.slice(0, 160)}`, type: "permission_error", code: 403 } }), { status: 403, headers: outHeaders });
+  }
+  // 仅 401（且非 HTML/WAF 页面）标登录失效
+  if (status === 401 && !isHtml && !isWaf) {
     outHeaders["X-Magpie-Sign-In"] = "expired";
-    return new Response(JSON.stringify({ error: { message: "Tabbit 登录已失效，请重新登录或重新导入 Cookie", type: "authentication_error", code: 401 } }), { status: 401, headers: outHeaders });
+    return new Response(JSON.stringify({ error: { message: "Tabbit 登录已失效（401），请重新登录或重新导入 Cookie", type: "authentication_error", code: 401 } }), { status: 401, headers: outHeaders });
   }
   outHeaders["X-Magpie-Sign-In"] = "kept";
-  return new Response(JSON.stringify({ error: { message: `Tabbit 上游返回 HTTP ${status}：${String(bodyText).slice(0, 300)}`, type: status === 403 ? "permission_error" : "upstream_error", code: status } }), { status: status >= 400 ? status : 502, headers: outHeaders });
+  return new Response(JSON.stringify({ error: { message: `Tabbit 上游返回 HTTP ${status}：${rawText.slice(0, 200)}`, type: "upstream_error", code: status } }), { status: status >= 400 ? status : 502, headers: outHeaders });
 }
 
 function openaiCompletionJson(model, content, reasoning) {
@@ -791,8 +815,9 @@ function powershellDpapiUnprotect(data) {
     .then(({ stdout }) => Buffer.from(String(stdout).trim(), "base64"));
 }
 
-let cachedMasterKey = null;
+const masterKeyCache = new Map();
 async function getChromiumMasterKey(userDataDir) {
+  const cachedMasterKey = masterKeyCache.get(userDataDir);
   if (cachedMasterKey) return cachedMasterKey;
   const lsPath = path.join(userDataDir, "Local State");
   const ls = JSON.parse(fs.readFileSync(lsPath, "utf8"));
@@ -802,7 +827,7 @@ async function getChromiumMasterKey(userDataDir) {
   const blob = raw.subarray(0, 5).toString("ascii") === "DPAPI" ? raw.subarray(5) : raw;
   const plain = await powershellDpapiUnprotect(blob);
   if (!plain || plain.length !== 32) throw new Error(`DPAPI 解出的 master key 长度异常（${plain?.length || 0} 字节）`);
-  cachedMasterKey = plain;
+  masterKeyCache.set(userDataDir, plain);
   return plain;
 }
 
@@ -859,9 +884,20 @@ async function readLocalTabbitCookies() {
   for (const profile of profiles) {
     const ckPath = path.join(ud, profile, "Network", "Cookies");
     if (!fs.existsSync(ckPath)) continue;
-    const tmp = path.join(dataDir(), `cookies-read-${process.pid}-${Date.now()}.db`);
+    const tmp = path.join(dataDir(), `cookies-read-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.db`);
     try {
-      fs.copyFileSync(ckPath, tmp);
+      // 浏览器多窗口同时运行时 Cookies SQLite 可能被独占锁短暂占用：复制重试 3 次，失败只记录并尝试下一个 Profile
+      let copied = false;
+      for (let copyTry = 0; copyTry < 3 && !copied; copyTry++) {
+        try {
+          fs.copyFileSync(ckPath, tmp);
+          copied = true;
+        } catch (copyErr) {
+          if (copyTry < 2) await sleep(400 * (copyTry + 1));
+          else errors.push(`${profile}: Cookie 数据库复制失败（可能被浏览器占用）：${copyErr?.message || copyErr}`);
+        }
+      }
+      if (!copied) continue;
       const db = new DatabaseSync(tmp, { readOnly: true });
       const rows = db.prepare("SELECT host_key, name, encrypted_value FROM cookies WHERE host_key LIKE '%tabbit.com' OR host_key LIKE '%tabbit.ai'").all();
       db.close();
@@ -1007,7 +1043,7 @@ export async function TabbitPlugin(_input, _options) {
           async authorize(inputs) {
             const site = inputs?.site === "global" ? "global" : "cn";
             const origin = ORIGINS[site];
-            const win = await chromeLauncher({ startUrl: `${origin}/newtab`, namespace: "tabbit", rootDir: dataDir() });
+            const win = await chromeLauncher({ startUrl: `${origin}/login`, namespace: "tabbit", rootDir: dataDir() });
             const cookiePromise = (async () => {
               const deadline = Date.now() + 5 * 60_000;
               try {
@@ -1347,7 +1383,9 @@ async function probeTokenStatus(origin, cookie) {
   try {
     const r = await httpFetch(`${origin}${QUOTA_PATH}`, { headers: baseHeaders(origin, cookie), timeoutMs: 15_000 });
     const text = await r.text().catch(() => "");
-    const explicitAuthInvalid = /请先登录|未登录|token.*(expired|invalid)|登录已过期|请先登陆/i.test(text);
+    // 只在非 HTML/WAF 且状态为 401（或 400 JSON 业务拒绝码）时判明确凭证失效；403/429/5xx 一律不算
+    const isHtml = /<html|<!doctype html|captcha/i.test(text);
+    const explicitAuthInvalid = r.status === 401 && !isHtml && /请先登录|未登录|token.*(expired|invalid)|登录已过期|请先登陆|unauthorized|invalid_token/i.test(text);
     return { ok: r.status === 200, status: r.status, text, explicitAuthInvalid };
   } catch (e) {
     return { ok: false, status: 0, networkError: true, error: String(e?.message || e) };
@@ -1357,7 +1395,7 @@ async function probeTokenStatus(origin, cookie) {
 /** 登录时校验：上游配额接口明确 401 才拒绝登录；403/429 等风控限流不误杀有效 JWT。 */
 async function verifyTokenOrThrow(parsed) {
   const r = await probeTokenStatus(parsed.origin, parsed.cookie);
-  if (r.status === 401 || r.explicitAuthInvalid) {
+  if (r.status === 401 && r.explicitAuthInvalid) {
     throw new Error("Tabbit token 未通过上游登录校验（401 请先登录），请确认 Cookie 完整或重新登录后重试");
   }
   return r;
@@ -1381,7 +1419,9 @@ export const _internal = {
   openTabbitChat,
   openV1Fallback,
   errorResponseFromUpstream,
+  getSignKey,
+  signKeyCache,
   setChromeLauncher(fn) { chromeLauncher = fn || ((opts) => launchChromeWindow(opts)); },
   setCdpCookieReader(fn) { cdpCookieReader = fn || cdpDefaultCookieReader; },
-  clearCaches() { signKeyCache.clear(); modelCatalogCache.clear(); refreshInflight.clear(); cachedMasterKey = null; },
+  clearCaches() { signKeyCache.clear(); signKeyInflight.clear(); modelCatalogCache.clear(); refreshInflight.clear(); masterKeyCache.clear(); },
 };
