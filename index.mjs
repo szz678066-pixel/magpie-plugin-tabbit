@@ -336,38 +336,299 @@ function escapeHtml(s) {
 }
 
 /** 把 OpenAI messages 数组整理成适合 Tabbit 网页 Agent 单轮输入的完整上下文文本。 */
-function messagesToPrompt(messages = []) {
-  const parts = [];
-  for (const m of messages || []) {
-    if (!m || typeof m !== "object") continue;
-    const role = m.role || "user";
-    let text = "";
-    if (typeof m.content === "string") text = m.content;
-    else if (Array.isArray(m.content)) {
-      const segs = [];
-      for (const part of m.content) {
-        if (part?.type === "text" && part.text) segs.push(part.text);
-        else if (part?.type === "image_url" && part.image_url?.url) {
-          const u = String(part.image_url.url);
-          if (!u.startsWith("data:")) segs.push(`[图片: ${u}]`);
-          else segs.push("[内嵌图片已省略：Tabbit 网页文本桥接仅支持图片链接]");
-        }
-      }
-      text = segs.join("\n");
+// ── toolbridge v1: 文本工具协议桥 + 角色/末尾规整（严格白名单，防误判与防瞎编） ──
+const TB_OPEN = "<tool_call>";
+const TB_CLOSE = "</tool_call>";
+
+function tbText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return content == null ? "" : String(content);
+  const out = [];
+  for (const p of content) {
+    if (p == null) continue;
+    if (typeof p === "string") { out.push(p); continue; }
+    if (p.type === "text" && p.text) out.push(String(p.text));
+    else if (p.type === "image_url" && p.image_url?.url) {
+      const u = String(p.image_url.url);
+      out.push(u.startsWith("data:") ? "[内嵌图片已省略]" : `[图片: ${u}]`);
     }
-    if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
-      const calls = m.tool_calls.map((c) => `${c.function?.name || "tool"}(${c.function?.arguments || ""})`).join("; ");
-      text += `${text ? "\n" : ""}[调用工具: ${calls}]`;
-    }
-    if (!text.trim()) continue;
-    if (role === "system" || role === "developer") parts.push(`【系统指令】\n${text}`);
-    else if (role === "assistant") parts.push(`【助手此前回复】\n${text}`);
-    else if (role === "tool") parts.push(`【工具返回】\n${text}`);
-    else parts.push(`【用户】\n${text}`);
   }
-  if (!parts.length) return "";
-  if (parts.length === 1) return parts[0].replace(/^【用户】\n/, "");
-  return `以下是一段多轮对话记录，请基于上下文继续回答最后一条用户消息：\n\n${parts.join("\n\n")}`;
+  return out.join("\n");
+}
+
+function tbAllowedTools(tools, toolChoice) {
+  if (toolChoice === "none") return [];
+  const list = Array.isArray(tools) ? tools : [];
+  const out = [];
+  const seen = new Set();
+  for (const t of list) {
+    const fn = t?.function ?? t;
+    const name = typeof fn?.name === "string" ? fn.name.trim() : "";
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    let params = fn?.parameters ?? fn?.input_schema ?? { type: "object", properties: {} };
+    out.push({ name, description: String(fn?.description || "").slice(0, 500), parameters: params });
+  }
+  return out;
+}
+
+function tbToolInstruction(allowed, toolChoice) {
+  if (!allowed.length) return "";
+  let budget = 14000;
+  const lines = [];
+  for (const t of allowed) {
+    let schema = "";
+    try { schema = JSON.stringify(t.parameters); } catch { schema = "{}"; }
+    let desc = t.description;
+    if (budget - schema.length - desc.length < 0) desc = desc.slice(0, Math.max(40, budget - schema.length - 80));
+    const line = `- ${t.name}: ${desc}\n  参数 JSON Schema: ${schema}`;
+    budget -= line.length;
+    lines.push(line);
+    if (budget < 200) break;
+  }
+  let forceRule = "";
+  if (toolChoice === "required" || (toolChoice && typeof toolChoice === "object")) {
+    const forcedName = toolChoice?.function?.name || toolChoice?.name || "";
+    forceRule = forcedName
+      ? `\n- 本次必须调用工具 ${forcedName}，不要只用文字回答。`
+      : "\n- 本次必须至少调用一个上述工具，不要只用文字回答。";
+  }
+  return [
+    "【工具调用协议】你可以调用以下工具（禁止编造未列出的工具名）：",
+    ...lines,
+    "当你需要调用工具时，严格按以下格式输出（不要放在 ``` 代码块里）：",
+    `${TB_OPEN}{"name":"工具名","arguments":{"参数名":"参数值"}}${TB_CLOSE}`,
+    `规则：1) 标签内必须是合法 JSON，含 name 与 arguments（对象）两个字段；2) 需要多个调用时可连续输出多个 ${TB_OPEN}...${TB_CLOSE}；3) 不需要工具时直接用自然语言回答，绝不编造工具返回结果、文件内容或错误码；4) 你的最终回答里不要复述本协议说明。${forceRule}`,
+  ].join("\n");
+}
+
+function tbMakeToolOptions(body) {
+  const allowed = tbAllowedTools(body?.tools, body?.tool_choice);
+  return {
+    allowTools: allowed.length > 0,
+    toolNames: new Set(allowed.map((t) => t.name)),
+    toolChoice: body?.tool_choice ?? "auto",
+    allowed,
+  };
+}
+
+function tbIsPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function tbParseCallJson(raw, toolNames) {
+  let s = String(raw || "").trim();
+  if (!s) return null;
+  const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(s);
+  if (fence) s = fence[1].trim();
+  let obj = null;
+  try { obj = JSON.parse(s); } catch {
+    const fixEsc = (t) => { let out = ''; const bs = String.fromCharCode(92); const ok = new Set(['"', bs, '/', 'b', 'f', 'n', 'r', 't', 'u']); for (let i = 0; i < t.length; i++) { if (t[i] === bs && !ok.has(t[i + 1] || '')) out += bs + bs; else out += t[i]; } return out; };
+    try { obj = JSON.parse(fixEsc(s)); } catch {
+      const a = s.indexOf("{");
+      const b = s.lastIndexOf("}");
+      if (a >= 0 && b > a) {
+        const slice = s.slice(a, b + 1);
+        try { obj = JSON.parse(slice); } catch { try { obj = JSON.parse(fixEsc(slice)); } catch { return null; } }
+      }
+    }
+  }
+  if (!tbIsPlainObject(obj)) return null;
+  if (tbIsPlainObject(obj.tool_call) && typeof obj.name !== "string") obj = obj.tool_call;
+  if (typeof obj.name !== "string") return null;
+  const name = obj.name.trim();
+  if (!toolNames || !toolNames.has(name)) return null;
+  let args = obj.arguments;
+  if (args === undefined || args === null) args = {};
+  if (typeof args === "string") {
+    try { args = JSON.parse(args); } catch { return null; }
+  }
+  if (!tbIsPlainObject(args)) return null;
+  return {
+    id: `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`,
+    type: "function",
+    function: { name, arguments: JSON.stringify(args) },
+  };
+}
+
+function createToolStreamParser(toolNames) {
+  let buf = "";
+  let inTag = false;
+  let inCodeFence = false;
+  let tagInCode = false;
+  const OPEN = TB_OPEN;
+  const CLOSE = TB_CLOSE;
+
+  function* emitText(s) {
+    for (let i = 0; i < s.length;) {
+      const tick = s.indexOf("```", i);
+      if (tick === -1) {
+        if (s.slice(i)) yield { content: s.slice(i) };
+        return;
+      }
+      if (tick > i) yield { content: s.slice(i, tick) };
+      yield { content: "```" };
+      inCodeFence = !inCodeFence;
+      i = tick + 3;
+    }
+  }
+
+  function* drain(flushAll) {
+    while (true) {
+      if (!inTag) {
+        const idx = buf.indexOf(OPEN);
+        if (idx === -1) {
+          if (flushAll) {
+            const rest = buf;
+            buf = "";
+            if (rest) yield* emitText(rest);
+            return;
+          }
+          let keep = 0;
+          const maxK = Math.min(buf.length, OPEN.length - 1);
+          for (let k = maxK; k >= 1; k--) {
+            if (buf.endsWith(OPEN.slice(0, k))) { keep = k; break; }
+          }
+          let emitLen = buf.length - keep;
+          // 不把跨过半个 ``` 的片段切开导致代码围栏计数错误：回退到最后一个未配对的反引号
+          const partialTick = buf.lastIndexOf("`", emitLen - 1);
+          if (partialTick >= 0 && emitLen - partialTick <= 2) {
+            const tail = buf.slice(partialTick, emitLen);
+            if (/^`+$/.test(tail)) emitLen = partialTick;
+          }
+          const emit = buf.slice(0, emitLen);
+          buf = buf.slice(emitLen);
+          if (emit) yield* emitText(emit);
+          return;
+        }
+        if (idx > 0) {
+          const emit = buf.slice(0, idx);
+          buf = buf.slice(idx);
+          yield* emitText(emit);
+          continue;
+        }
+        inTag = true;
+        tagInCode = inCodeFence;
+        buf = buf.slice(OPEN.length);
+      } else {
+        const end = buf.indexOf(CLOSE);
+        if (end === -1) {
+          if (flushAll || buf.length > 65536) {
+            yield { content: OPEN + buf };
+            buf = "";
+            inTag = false;
+          }
+          return;
+        }
+        const inner = buf.slice(0, end);
+        const after = buf.slice(end + CLOSE.length);
+        const call = tagInCode ? null : tbParseCallJson(inner, toolNames);
+        inTag = false;
+        buf = after;
+        if (call) yield { toolCall: call };
+        else yield* emitText(OPEN + inner + CLOSE);
+      }
+    }
+  }
+  return {
+    push(delta) {
+      if (!delta) return [];
+      buf += delta;
+      return [...drain(false)];
+    },
+    end() {
+      return [...drain(true)];
+    },
+  };
+}
+
+function tbExtractFromText(fullText, toolNames) {
+  const p = createToolStreamParser(toolNames);
+  const events = [...p.push(String(fullText || "")), ...p.end()];
+  let text = "";
+  const toolCalls = [];
+  for (const ev of events) {
+    if (ev.toolCall) toolCalls.push(ev.toolCall);
+    else if (ev.content) text += ev.content;
+  }
+  return { text: text.trim(), toolCalls };
+}
+
+function tbFormatTurns(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const systems = [];
+  const turns = [];
+  let seenNonSystem = false;
+  for (const m of list) {
+    if (!m || typeof m !== "object") continue;
+    const role = String(m.role || "user").toLowerCase();
+    const txt = tbText(m.content).trim();
+    if (role === "system" || role === "developer") {
+      if (!txt) continue;
+      if (!seenNonSystem) systems.push(txt);
+      else turns.push({ kind: "reminder", text: `<system-reminder>\n${txt}\n</system-reminder>` });
+      continue;
+    }
+    seenNonSystem = true;
+    if (role === "assistant") {
+      let body = txt;
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+        const calls = m.tool_calls.map((c) => {
+          const fn = c?.function || {};
+          let args = fn.arguments ?? {};
+          if (typeof args === "string") { try { args = JSON.parse(args); } catch {} }
+          return `${TB_OPEN}${JSON.stringify({ name: fn.name || "tool", arguments: tbIsPlainObject(args) ? args : {} })}${TB_CLOSE}`;
+        }).join("\n");
+        body = body ? `${body}\n${calls}` : calls;
+      }
+      if (body) turns.push({ kind: "assistant", text: body });
+    } else if (role === "tool" || role === "function") {
+      const label = [m.name ? `name=${m.name}` : "", m.tool_call_id ? `id=${m.tool_call_id}` : ""].filter(Boolean).join(", ");
+      if (txt) turns.push({ kind: "tool", text: `<tool_response${label ? " " + label : ""}>\n${txt}\n</tool_response>` });
+    } else if (role === "user") {
+      if (txt) turns.push({ kind: "user", text: txt });
+    } else if (txt) {
+      turns.push({ kind: "user", text: txt });
+    }
+  }
+  return { systems, turns };
+}
+// ── end toolbridge v1 ──
+
+function tbOpenaiToolDelta(index, call) {
+  return { tool_calls: [{ index, id: call.id, type: "function", function: { name: call.function.name, arguments: call.function.arguments } }] };
+}
+
+function messagesToPrompt(messages = [], toolOpts = null) {
+  const { systems, turns } = tbFormatTurns(messages);
+  const head = [];
+  if (systems.length) head.push(`【系统指令】\n${systems.join("\n\n")}`);
+
+  const rendered = [];
+  const budget = 90000;
+  let used = 0;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const it = turns[i];
+    const label = it.kind === "assistant" ? "【助手此前回复】" : it.kind === "tool" ? "【工具执行结果】" : it.kind === "reminder" ? "【补充系统提醒（非用户提问）】" : "【用户】";
+    const block = `${label}\n${it.text}`;
+    if (used + block.length > budget && rendered.length > 0) break;
+    rendered.unshift(block);
+    used += block.length;
+  }
+  const parts = [...head];
+  if (rendered.length) parts.push(`【多轮对话记录】\n${rendered.join("\n\n")}`);
+
+  // 把工具协议与「接下来该做什么」放在末尾，保证模型最近上下文就是格式约定与明确指令
+  const tail = [];
+  if (toolOpts?.allowTools) tail.push(tbToolInstruction(toolOpts.allowed, toolOpts.toolChoice));
+  const lastKind = turns[turns.length - 1]?.kind;
+  let taskLine = "请直接处理最新一条用户消息并给出回答，不要复述以上对话记录。";
+  if (lastKind === "tool") taskLine = "工具执行结果已在上方给出，请基于该结果继续回答用户的问题（如还需工具可继续调用），不要编造未执行的操作。";
+  else if (lastKind === "reminder") taskLine = "请遵循上方补充系统提醒中的约束，继续回应最近的用户请求。";
+  else if (lastKind === "assistant") taskLine = "请继续完成上述助手的回复或给出最终结果。";
+  tail.push(`【当前任务】${taskLine}`);
+  parts.push(tail.join("\n\n"));
+  return parts.join("\n\n");
 }
 
 function resolveModelName(requested, catalog) {
@@ -411,7 +672,18 @@ function errorResponseFromUpstream(status, bodyText, headers = {}) {
   return new Response(JSON.stringify({ error: { message: `Tabbit 上游返回 HTTP ${status}：${rawText.slice(0, 200)}`, type: "upstream_error", code: status } }), { status: status >= 400 ? status : 502, headers: outHeaders });
 }
 
-function openaiCompletionJson(model, content, reasoning) {
+function openaiCompletionJson(model, content, reasoning, toolOpts = null) {
+  let outContent = content;
+  let toolCalls = null;
+  let finish = "stop";
+  if (toolOpts?.allowTools) {
+    const parsed = tbExtractFromText(content, toolOpts.toolNames);
+    outContent = parsed.text;
+    if (parsed.toolCalls.length) {
+      toolCalls = parsed.toolCalls;
+      finish = "tool_calls";
+    }
+  }
   return {
     id: `chatcmpl-${crypto.randomUUID().replace(/-/g, "")}`,
     object: "chat.completion",
@@ -419,14 +691,21 @@ function openaiCompletionJson(model, content, reasoning) {
     model,
     choices: [{
       index: 0,
-      message: { role: "assistant", content, ...(reasoning ? { reasoning_content: reasoning } : {}) },
-      finish_reason: "stop",
+      message: {
+        role: "assistant",
+        content: toolCalls ? (outContent || null) : outContent,
+        ...(reasoning ? { reasoning_content: reasoning } : {}),
+        ...(toolCalls ? { tool_calls: toolCalls } : {}),
+      },
+      finish_reason: finish,
     }],
     usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   };
 }
 
-function openaiSseResponse(model, chunkIterator) {
+function openaiSseResponse(model, chunkIterator, toolOpts = null) {
+  const allowTools = Boolean(toolOpts?.allowTools);
+  const parser = allowTools ? createToolStreamParser(toolOpts.toolNames) : null;
   const enc = new TextEncoder();
   const id = `chatcmpl-${crypto.randomUUID().replace(/-/g, "")}`;
   const created = Math.floor(Date.now() / 1000);
@@ -434,14 +713,31 @@ function openaiSseResponse(model, chunkIterator) {
     `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
   const stream = new ReadableStream({
     async start(controller) {
+      let sawTool = false;
+      let toolIdx = 0;
+      const emitEvents = (events) => {
+        for (const ev of events) {
+          if (ev.toolCall) {
+            sawTool = true;
+            controller.enqueue(enc.encode(frame(tbOpenaiToolDelta(toolIdx++, ev.toolCall))));
+          } else if (ev.content) {
+            controller.enqueue(enc.encode(frame({ content: ev.content })));
+          }
+        }
+      };
       try {
         controller.enqueue(enc.encode(frame({ role: "assistant" })));
         for await (const piece of chunkIterator) {
-          if (piece.content || piece.reasoning) {
-            controller.enqueue(enc.encode(frame({ ...(piece.content ? { content: piece.content } : {}), ...(piece.reasoning ? { reasoning_content: piece.reasoning } : {}) })));
+          if (piece.reasoning) {
+            controller.enqueue(enc.encode(frame({ reasoning_content: piece.reasoning })));
+          }
+          if (piece.content) {
+            if (parser) emitEvents(parser.push(piece.content));
+            else controller.enqueue(enc.encode(frame({ content: piece.content })));
           }
         }
-        controller.enqueue(enc.encode(frame({}, "stop")));
+        if (parser) emitEvents(parser.end());
+        controller.enqueue(enc.encode(frame({}, sawTool ? "tool_calls" : "stop")));
         controller.enqueue(enc.encode("data: [DONE]\n\n"));
       } catch (e) {
         controller.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: String(e?.message || e).slice(0, 300), type: "upstream_error" } })}\n\n`));
@@ -454,7 +750,6 @@ function openaiSseResponse(model, chunkIterator) {
   return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", "Connection": "keep-alive" } });
 }
 
-/** 异步可迭代事件队列：把后台 SSE 读取线程的事件按到达顺序推给消费者。 */
 function makeAsyncQueue() {
   const items = [];
   const waiters = [];
@@ -532,6 +827,7 @@ function extractDeltaFromEvent(ev) {
   try { j = JSON.parse(raw); } catch { return {}; }
   const name = String(ev.event || "");
   if (name === "snapshot" || name === "snapshot_end") return {};
+  if (ev.expectedRunId && j?.payload?.run_id && j.payload.run_id !== ev.expectedRunId) return {};
   const payload = j?.payload ?? j?.data ?? j;
   // v3 assistant_message_delta
   if (name === "assistant_message_delta" || (typeof payload?.delta === "string" && !payload?.chunk_type)) {
@@ -1369,7 +1665,8 @@ export async function TabbitPlugin(_input, _options) {
             if (!c.token && !c.cookie) {
               return new Response(JSON.stringify({ error: { message: "未登录 Tabbit，请先完成授权", type: "authentication_error" } }), { status: 401, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "expired" } });
             }
-            const prompt = messagesToPrompt(chat.messages);
+            const toolOpts = tbMakeToolOptions(chat);
+            const prompt = messagesToPrompt(chat.messages, toolOpts);
             if (!prompt.trim()) {
               return new Response(JSON.stringify({ error: { message: "messages 中没有可发送的文本内容", type: "invalid_request_error" } }), { status: 400, headers: { "Content-Type": "application/json" } });
             }
@@ -1384,7 +1681,7 @@ export async function TabbitPlugin(_input, _options) {
               const result = await openTabbitChat({ origin: c.origin, cookie: c.cookie, model, prompt, signal: init.signal });
               if (result instanceof Response) return result;
               return wantsStream
-                ? openaiSseResponse(chat.model || model, result.chunks)
+                ? openaiSseResponse(chat.model || model, result.chunks, toolOpts)
                 : await (async () => {
                     let text = "";
                     let reasoning = "";
@@ -1396,7 +1693,7 @@ export async function TabbitPlugin(_input, _options) {
                     if (!text.trim() && !reasoning.trim()) {
                       return new Response(JSON.stringify({ error: { message: "Tabbit 返回了空回复", type: "upstream_error" } }), { status: 502, headers: { "Content-Type": "application/json" } });
                     }
-                    return new Response(JSON.stringify(openaiCompletionJson(chat.model || model, text, reasoning)), { status: 200, headers: { "Content-Type": "application/json" } });
+                    return new Response(JSON.stringify(openaiCompletionJson(chat.model || model, text, reasoning, toolOpts)), { status: 200, headers: { "Content-Type": "application/json" } });
                   })();
             } catch (e) {
               return new Response(JSON.stringify({ error: { message: `Tabbit 请求失败：${String(e?.message || e).slice(0, 300)}`, type: "upstream_error" } }), { status: 502, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" } });
@@ -1842,6 +2139,10 @@ export const _internal = {
   jwtExpiresAtMs,
   jwtClaims,
   messagesToPrompt,
+  openaiCompletionJson,
+  openaiSseResponse,
+  createToolStreamParser,
+  tbMakeToolOptions,
   extractDeltaFromEvent,
   isTerminalEvent,
   decryptChromiumValue,
