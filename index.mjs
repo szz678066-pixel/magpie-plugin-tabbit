@@ -30,6 +30,17 @@ const DEFAULT_SIGN_KEY = String.fromCharCode(
 const BATCH_DELETE_ACTION = "40c94dccf57c1f59cc29a71a683b2d9699f558a04f";
 const MODELS_PATH = "/proxy/v1/model_config/models?a=0&scene=chat";
 const QUOTA_PATH = "/api/v3/chat/quota";
+const SIGNIN_STATUS_PATH = "/api/commerce/activity/v1/sign-in/status?scene_codes=desktop_pet";
+const SIGNIN_CLAIM_PATH = "/api/commerce/activity/v1/sign-in";
+const BASE_INFO_PATH = "/proxy/v0/user/base-info";
+// 真机 CDP 实测：web.tabbit.com/login、/newtab 在非 Tabbit 浏览器中会被官方 chrome-theme-init 脚本
+// 改写为 /?ct=login（营销落地页，点按钮跳 www.tabbit.com 下载页）。
+// 官方自身规则允许保留不跳的路径：/login?callback=/member/renewal-confirm（仅 callback 白名单，
+// 不可同时带 redirect），页面稳定停留在 web.tabbit.com 域内展示手机号验证码登录界面。
+const LOGIN_URLS = {
+  cn: "https://web.tabbit.com/login?callback=/member/renewal-confirm",
+  global: "https://web.tabbit.ai/login?callback=/member/renewal-confirm",
+};
 
 // 静态兜底模型目录（未登录或目录接口暂时不可用时供模型选择器展示）
 const STATIC_MODELS = {
@@ -935,22 +946,68 @@ async function readLocalTabbitCookies() {
 }
 
 async function cdpDefaultCookieReader(port, timeoutMs = 5000) {
-  const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) });
-  const ver = await r.json();
-  const wsUrl = ver.webSocketDebuggerUrl;
-  return new Promise((resolve, reject) => {
+  let ver = null;
+  for (let i = 0; i < 4 && !ver; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) });
+      ver = await r.json();
+    } catch { await new Promise((r) => setTimeout(r, 250)); }
+  }
+  const wsUrl = ver?.webSocketDebuggerUrl;
+  if (!wsUrl) throw new Error("CDP 端口暂不可用");
+  const callMethod = (method) => new Promise((resolve) => {
+    let settled = false;
     const ws = new globalThis.WebSocket(wsUrl);
-    const t = setTimeout(() => { try { ws.close(); } catch {} reject(new Error("CDP 超时")); }, timeoutMs);
-    ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: "Storage.getCookies", params: {} }));
+    const t = setTimeout(() => { if (!settled) { settled = true; try { ws.close(); } catch {} resolve(null); } }, timeoutMs);
+    ws.onopen = () => { try { ws.send(JSON.stringify({ id: 1, method, params: {} })); } catch {} };
     ws.onmessage = (ev) => {
       try {
         const m = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
-        if (m.id === 1) { clearTimeout(t); try { ws.close(); } catch {} resolve(m.result?.cookies || []); }
+        if (m.id === 1 && !settled) {
+          settled = true;
+          clearTimeout(t);
+          try { ws.close(); } catch {}
+          if (m.error) return resolve(null);
+          resolve(Array.isArray(m.result?.cookies) ? m.result.cookies : []);
+        }
       } catch {}
     };
-    ws.onerror = () => { clearTimeout(t); try { ws.close(); } catch {} reject(new Error("CDP 连接失败")); };
+    ws.onerror = () => { if (!settled) { settled = true; clearTimeout(t); resolve(null); } };
+  });
+  // 优先 Network.getAllCookies（含 httpOnly），不支持时回退 Storage.getCookies
+  const c1 = await callMethod("Network.getAllCookies");
+  if (Array.isArray(c1) && c1.length) return c1;
+  const c2 = await callMethod("Storage.getCookies");
+  return Array.isArray(c2) ? c2 : [];
+}
+
+async function cdpDefaultEval(port, expression, timeoutMs = 15000) {
+  let list = null;
+  for (let i = 0; i < 4 && !list; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(timeoutMs) });
+      list = await r.json();
+    } catch { await sleep(250); }
+  }
+  const pages = (Array.isArray(list) ? list : []).filter((t) => t.type === "page" && t.webSocketDebuggerUrl);
+  const page = pages.find((t) => /web\.tabbit\.(com|ai)/.test(String(t.url || ""))) || pages[0];
+  if (!page) throw new Error("未找到 Tabbit 页面 target");
+  return new Promise((resolve, reject) => {
+    const ws = new globalThis.WebSocket(page.webSocketDebuggerUrl);
+    const t = setTimeout(() => { try { ws.close(); } catch {} reject(new Error("CDP evaluate 超时")); }, timeoutMs);
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }));
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const m = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
+        if (m.id === 1) { clearTimeout(t); try { ws.close(); } catch {} resolve(m.result?.result?.value); }
+      } catch {}
+    };
+    ws.onerror = () => { clearTimeout(t); try { ws.close(); } catch {} reject(new Error("CDP WebSocket 连接失败")); };
   });
 }
+let cdpPageEvaluator = cdpDefaultEval;
 
 let chromeLauncher = (opts) => launchChromeWindow(opts);
 let cdpCookieReader = cdpDefaultCookieReader;
@@ -1028,7 +1085,7 @@ export async function TabbitPlugin(_input, _options) {
         // 方式 1：独立 Google Chrome 网页登录，CDP 轮询 token Cookie
         {
           type: "oauth",
-          label: "独立 Chrome 网页登录 Tabbit（推荐，不过期自动关窗）",
+          label: "Tabbit 网页登录（独立 Chrome，默认国内站，不过期自动关窗）",
           prompts: [
             {
               type: "select",
@@ -1043,7 +1100,10 @@ export async function TabbitPlugin(_input, _options) {
           async authorize(inputs) {
             const site = inputs?.site === "global" ? "global" : "cn";
             const origin = ORIGINS[site];
-            const win = await chromeLauncher({ startUrl: `${origin}/login`, namespace: "tabbit", rootDir: dataDir() });
+            // 已探测验证：使用官方 login.bce 之外的 callback 白名单登录页，避免 chrome-theme-init 改写为 /?ct=login
+            const loginUrl = LOGIN_URLS[site] || LOGIN_URLS.cn;
+            const win = await chromeLauncher({ startUrl: loginUrl, namespace: "tabbit", rootDir: dataDir() });
+            let navigatedBack = false;
             const cookiePromise = (async () => {
               const deadline = Date.now() + 5 * 60_000;
               try {
@@ -1051,26 +1111,66 @@ export async function TabbitPlugin(_input, _options) {
                   if (win.child && win.child.exitCode !== null) throw new Error("Google Chrome 窗口已被手动关闭，登录未完成");
                   let cookies = [];
                   try { cookies = await cdpCookieReader(win.port, 5000); } catch {}
+                  // 按站点域收集 Cookie（国内站绝不混入 tabbit.ai 国际站的 token）
                   const cm = new Map();
                   for (const c of cookies) {
-                    if (String(c.domain || "").includes("tabbit")) cm.set(c.name, String(c.value || ""));
+                    const d = String(c.domain || "");
+                    const belongs = site === "cn"
+                      ? (d.endsWith("tabbit.com") || d === "web.tabbit.com")
+                      : (d.endsWith("tabbit.ai") || d === "web.tabbit.ai");
+                    if (belongs && String(c.value || "")) cm.set(c.name, String(c.value));
                   }
+                  // 若 Cookie 里没有，但页面内 document.cookie 有（同域非 HttpOnly 兜底），一并收集
+                  let pageUrl = "";
+                  try {
+                    pageUrl = String(await cdpPageEvaluator(win.port, "location.href", 5000) || "");
+                  } catch {}
+                  if (cm.get("token") == null) {
+                    try {
+                      const docCookie = await cdpPageEvaluator(win.port, "document.cookie", 5000);
+                      if (typeof docCookie === "string") {
+                        for (const part of docCookie.split(";")) {
+                          const eq = part.indexOf("=");
+                          if (eq > 0) {
+                            const k = part.slice(0, eq).trim(), v = part.slice(eq + 1).trim();
+                            if (k && v && !cm.has(k)) cm.set(k, v);
+                          }
+                        }
+                      }
+                    } catch {}
+                  }
+
+                  // 若被改写回 /?ct=... 或跳到营销站 tabbit.com/www.tabbit.com（非 web.tabbit.*），拉回登录 URL
+                  if (!cm.get("token")) {
+                    const offLogin = pageUrl && (!/^https:\/\/web\.tabbit\.(com|ai)\//i.test(pageUrl) || /[?&]ct=/i.test(pageUrl));
+                    if (offLogin && !navigatedBack) {
+                      navigatedBack = true;
+                      try { await cdpPageEvaluator(win.port, `location.replace(${JSON.stringify(loginUrl)})`, 8000); } catch {}
+                    }
+                  }
+
                   const tok = cm.get("token") || "";
                   if (tok.startsWith("eyJ") && tokenLocallyFresh(tok)) {
                     const exp = jwtExpiresAtMs(tok);
-                    // 排除访客短 token：要求有效 JWT 至少 5 分钟寿命且带 user_id 或 sub/id
                     const claims = jwtClaims(tok) || {};
                     if ((exp && exp - Date.now() > 5 * 60_000) && (claims.sub || claims.id || cm.get("user_id"))) {
                       const ordered = ["token", "user_id", "SAPISID", "managed", "NEXT_LOCALE"];
                       const names = [...ordered.filter((n) => cm.has(n)), ...[...cm.keys()].filter((n) => !ordered.includes(n))];
                       const cookie = names.map((n) => `${n}=${cm.get(n)}`).join("; ");
-                      try { await win.close(); } catch {}
-                      return parseCookieInput(cookie, site);
+                      const parsed = parseCookieInput(cookie, site);
+                      // 关键契约：在关窗前先调上游只读接口验证 token 真实有效（如 /proxy/v0/user/base-info 或配额接口），
+                      // 绝不未验证就关窗返回！访客短 token / 空身份 token 在此被剔除并继续等正式登录。
+                      const verified = await verifyTokenForCredential(parsed);
+                      if (verified.ok) {
+                        try { await win.close(); } catch {}
+                        return parsed;
+                      }
+                      // 明确 401/未登录说明不是有效用户 token，继续轮询等用户完成登录（不提示错误、不关窗）
                     }
                   }
                   await sleep(1500);
                 }
-                throw new Error("等待 Tabbit 网页登录超时（5 分钟未检测到有效 token Cookie）");
+                throw new Error("等待 Tabbit 网页登录超时（5 分钟未检测到经上游验证有效的用户 token Cookie）");
               } catch (e) {
                 try { await win.close(); } catch {}
                 throw e;
@@ -1078,13 +1178,12 @@ export async function TabbitPlugin(_input, _options) {
             })();
             return {
               url: "",
-              instructions: `已打开独立 Google Chrome 窗口（非默认浏览器 Edge）访问 ${origin}。请完成登录，检测到登录 token 后窗口会自动关闭。`,
+              instructions: `已打开独立 Google Chrome 窗口（非默认浏览器 Edge）并停在 Tabbit AI 登录页 ${loginUrl}（已避开跳转营销下载页）。请在页面内输入手机号获取验证码完成登录，验证通过后窗口自动关闭。`,
               method: "auto",
               opened: true,
               async callback() {
                 try {
                   const parsed = await cookiePromise;
-                  // 在线验证一次模型目录/配额（401 代表 token 无效）
                   await verifyTokenOrThrow(parsed);
                   return buildCredentialFromParsed(parsed, "Chrome 登录", { source: "chrome-login" });
                 } finally {
@@ -1308,68 +1407,331 @@ export async function TabbitPlugin(_input, _options) {
       async usage(getAuth) {
         const auth = (await getAuth().catch(() => null)) || {};
         const c = cookieFromAuth(auth);
-        if (!c.cookie && !c.token) return { error: "未登录 Tabbit", signIn: "kept", windows: [] };
+        const actions = [{ id: "checkin", label: "立即签到" }];
+        if (!c.cookie && !c.token) return { error: "未登录 Tabbit", signIn: "kept", windows: [], actions };
         try {
           const r = await httpFetch(`${c.origin}${QUOTA_PATH}`, { headers: baseHeaders(c.origin, c.cookie), timeoutMs: 15_000 });
-          if (r.status === 401) return { error: "Tabbit 登录已失效（401），请重新登录", signIn: "expired", windows: [] };
-          if (!r.ok) {
-            const msg = r.status === 429 ? "查询配额触发限流（429）" : r.status === 403 ? "上游拒绝配额查询（403，可能是风控或权限限制，登录态保留）" : `配额接口返回 HTTP ${r.status}`;
-            return { error: msg, signIn: "kept", windows: [] };
-          }
-          const { json } = await readJsonSafe(r);
-          let catalogCount = 0;
-          let unlimitedCount = 0;
-          try {
-            const cat = await fetchCatalog(c.origin, c.cookie);
-            catalogCount = cat.length;
-            unlimitedCount = cat.filter((m) => m.access === "free_unlimited").length;
-          } catch {}
+          // 并行只读拉取每日签到状态（失败静默降级，不影响配额行）
+          const ciStatusP = readTabbitSigninStatus(c.origin, c.cookie).then(
+            (v) => ({ ok: true, v }),
+            (e) => ({ ok: false, e }),
+          );
 
-          const available = json?.available;
-          const cycleEnd = json?.current_cycle_end || json?.cycle_end || json?.reset_at;
-          const planText = json?.plan || json?.tier || json?.membership || json?.subscription || "";
           const windows = [];
-          if (typeof available === "boolean") {
+          let signinWindow = null;
+          const ciRes = await ciStatusP;
+          if (ciRes.ok) {
+            const st = ciRes.v.status;
+            const row = st?.results?.[0];
+            if (!row || row.activity_open === false) {
+              signinWindow = { name: "每日签到", aside: true, display: "签到活动当前未开放（已开启稍后自动重查）" };
+            } else if (row.signed_today === true) {
+              const days = Number(row.signed_days) || 0;
+              signinWindow = { name: "每日签到", aside: true, display: `今日已签${days > 0 ? ` · 连续 ${days} 天` : " ✓"}` };
+            } else {
+              const days = Number(row.signed_days) || 0;
+              signinWindow = { name: "每日签到", aside: true, display: `今日未签（已连续 ${days} 天，可点击下方「立即签到」）` };
+            }
+          } else if (ciRes.e?.status === 401) {
+            signinWindow = { name: "每日签到", aside: true, display: "登录已失效（401），请重新登录后签到" };
+          } else if (ciRes.e?.status === 429) {
+            signinWindow = { name: "每日签到", aside: true, display: "签到状态查询限流中（稍后自动刷新）" };
+          } else {
+            signinWindow = { name: "每日签到", aside: true, display: "签到状态暂未读取到（不影响下方模型额度）" };
+          }
+          if (signinWindow) windows.push(signinWindow);
+
+          if (r.status === 401) {
+            windows.push({ name: "周期配额", aside: true, display: "登录已失效（401），请重新登录" });
+            return { error: "Tabbit 登录已失效（401），请重新登录", signIn: "expired", windows, actions };
+          }
+          if (r.ok) {
+            const { json } = await readJsonSafe(r);
+            let catalogCount = 0;
+            let unlimitedCount = 0;
+            try {
+              const cat = await fetchCatalog(c.origin, c.cookie);
+              catalogCount = cat.length;
+              unlimitedCount = cat.filter((m) => m.access === "free_unlimited").length;
+            } catch {}
+
+            const available = json?.available;
+            const cycleEnd = json?.current_cycle_end || json?.cycle_end || json?.reset_at;
+            const planText = json?.plan || json?.tier || json?.membership || json?.subscription || "";
+            if (typeof available === "boolean") {
+              windows.push({
+                name: "周期配额状态",
+                aside: true,
+                display: available
+                  ? `配额可用${cycleEnd ? `（周期截止 ${formatTimeSafe(cycleEnd)}）` : ""}`
+                  : "当前周期配额已用尽",
+              });
+            }
             windows.push({
-              name: "周期配额状态",
-              used: available ? 0 : 100,
-              remaining: available ? 100 : 0,
+              name: "额度说明",
               aside: true,
-              display: available
-                ? `配额可用${cycleEnd ? `（周期截止 ${formatTimeSafe(cycleEnd)}）` : ""}`
-                : "当前周期配额已用尽",
+              display: "Default 模型为免费无限；其余免费计量模型按周期配额扣减，每日签到活动奖励以签到结果为准",
             });
+            if (catalogCount) {
+              windows.push({
+                name: "可用模型目录",
+                aside: true,
+                display: `共 ${catalogCount} 个模型（其中免费无限模型 ${unlimitedCount} 个）`,
+              });
+            }
+            if (planText) {
+              windows.push({ name: "会员计划", aside: true, display: `${translatePlanText(planText)}` });
+            }
+            return {
+              plan: planText ? translatePlanText(planText) : "Tabbit 套餐",
+              balance: typeof available === "boolean" ? (available ? "周期配额可用" : "周期配额已用尽") : `周期配额已查询${cycleEnd ? `（截止 ${formatTimeSafe(cycleEnd)}）` : ""}`,
+              signIn: "kept",
+              windows,
+              actions,
+            };
           }
-          windows.push({
-            name: "额度说明",
-            used: 0,
-            aside: true,
-            display: "Default 模型为免费无限；其余免费计量模型按周期配额扣减（上游未提供每日签到接口）",
-          });
-          if (catalogCount) {
-            windows.push({
-              name: "可用模型目录",
-              used: 0,
-              aside: true,
-              display: `共 ${catalogCount} 个模型（免费无限 ${unlimitedCount} 个）`,
-            });
-          }
-          if (planText) {
-            windows.push({ name: "会员计划", used: 0, aside: true, display: String(planText) });
-          }
-          return {
-            balance: typeof available === "boolean" ? (available ? "周期配额可用" : "周期配额已用尽") : `周期配额已查询${cycleEnd ? `（截止 ${formatTimeSafe(cycleEnd)}）` : ""}`,
-            windows,
-          };
+          const msg = r.status === 429 ? "查询配额触发限流（429）" : r.status === 403 ? "上游拒绝配额查询（403，可能是风控或权限限制，登录态保留）" : `配额接口返回 HTTP ${r.status}`;
+          return { error: msg, signIn: "kept", windows, actions };
         } catch (e) {
-          return { error: `配额查询异常：${String(e?.message || e).slice(0, 200)}`, signIn: "kept", windows: [] };
+          return { error: `配额查询异常：${String(e?.message || e).slice(0, 200)}`, signIn: "kept", windows: [], actions };
         }
       },
 
-      // 说明：经核对开源协议实现，Tabbit 上游没有可靠的每日签到/积分领取接口，
-      // 因此按规范不挂载假 checkin，避免向宿主返回误导性领取结果或触发风控。
+      async checkin(getAuth) {
+        try {
+          const auth = (await getAuth().catch(() => null)) || {};
+          const c = cookieFromAuth(auth);
+          return await runTabbitCheckin(c);
+        } catch (e) {
+          const status = Number(e?.status || 0);
+          const now = Date.now();
+          if (status === 401 && e?.explicitAuth) {
+            return { outcome: "failed", signIn: "expired", until: nextTabbitBjIso(now, 60 * 60_000), message: "Tabbit 登录已失效（401），请重新登录后再签到" };
+          }
+          if (status === 403 || isCaptchaMsg(e?.message)) {
+            return { outcome: "captcha", signIn: "kept", until: new Date(now + 4 * 3600_000).toISOString(), message: `Tabbit 签到触发人机/风控验证（${String(e?.message || "403").slice(0, 120)}），请在网页完成验证后手动重试` };
+          }
+          if (status === 429 || e?.retryAfter) {
+            const backoff = Math.max(60 * 60_000, parseRetryAfterMs(e?.retryAfter, 60 * 60_000));
+            return { outcome: "failed", signIn: "kept", until: new Date(now + backoff).toISOString(), message: "Tabbit 签到触发限流（429），已退避至少 1 小时后自动重试" };
+          }
+          return {
+            outcome: "failed",
+            signIn: "kept",
+            until: new Date(now + 2 * 3600_000).toISOString(),
+            message: `Tabbit 签到未完成：${String(e?.message || e).slice(0, 160)}（2 小时后自动重试）`,
+          };
+        }
+      },
+
+      async action(getAuth, _prov, { id } = {}) {
+        if (id === "checkin") {
+          const auth = (await getAuth().catch(() => null)) || {};
+          const c = cookieFromAuth(auth);
+          const r = await runTabbitCheckin(c);
+          return { message: r?.message || (r?.outcome === "done" ? "今日已签到" : "签到已处理"), outcome: r?.outcome };
+        }
+        return { message: `未知操作：${id || ""}` };
+      },
     },
   };
+}
+
+function translatePlanText(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "Tabbit 套餐";
+  if (/^[a-z_ -]+$/i.test(s)) {
+    const map = { free: "免费版", pro: "专业版", plus: "进阶版", max: "旗舰版", premium: "高级会员", standard: "标准版", basic: "基础版", enterprise: "企业版", team: "团队版", trial: "试用版" };
+    return map[s.toLowerCase()] || `套餐 ${s}`;
+  }
+  return s;
+}
+
+function nextTabbitBjIso(now = Date.now(), minMsFromNow = 0) {
+  const bj = new Date(now + 8 * 3600_000);
+  let target = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 0, 20, 0, 0);
+  const threshold = now + Math.max(5 * 60_000, minMsFromNow);
+  while (target - 8 * 3600_000 <= threshold) target += 24 * 3600_000;
+  return new Date(target - 8 * 3600_000).toISOString();
+}
+
+function parseRetryAfterMs(ra, fallbackMs) {
+  if (ra == null || ra === "") return fallbackMs;
+  const n = Number(ra);
+  if (Number.isFinite(n) && n > 0) return n * 1000;
+  const t = Date.parse(String(ra));
+  if (Number.isFinite(t) && t > Date.now()) return t - Date.now();
+  return fallbackMs;
+}
+
+function isCaptchaMsg(msg) {
+  return /滑块|人机|安全验证|验证码|captcha|geetest|punish|waf|risk|风控/i.test(String(msg || ""));
+}
+
+function isExplicitAuthMsg(text) {
+  return /请先登录|未登录|登录已过期|missing bearer token|invalid_token|token.*expired/i.test(String(text || ""));
+}
+
+function tabbitCheckinHeaders(origin, cookie, extra = {}) {
+  return { ...baseHeaders(origin, cookie, "/newtab"), Accept: "application/json", ...extra };
+}
+
+async function readTabbitSigninStatus(origin, cookie) {
+  const r = await httpFetch(`${origin}${SIGNIN_STATUS_PATH}`, {
+    method: "GET",
+    headers: tabbitCheckinHeaders(origin, cookie),
+    timeoutMs: 20_000,
+  });
+  const { text, json } = await readJsonSafe(r);
+  if (r.status === 401) {
+    throw Object.assign(new Error("Tabbit 登录已失效（401）"), { status: 401, explicitAuth: true });
+  }
+  if (r.status === 403) {
+    throw Object.assign(new Error(text.slice(0, 160) || "HTTP 403"), { status: 403 });
+  }
+  if (r.status === 429) {
+    throw Object.assign(new Error("HTTP 429 限流"), { status: 429, retryAfter: r.headers.get("retry-after") });
+  }
+  if (!r.ok) {
+    throw Object.assign(new Error(text.slice(0, 160) || `HTTP ${r.status}`), { status: r.status });
+  }
+  return { raw: json, status: json };
+}
+
+function extractSigninReward(...rows) {
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    for (const k of ["usage_reward_result", "reward_result", "reward", "usage_reward", "credit", "amount"]) {
+      const v = row[k];
+      if (v == null) continue;
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) return v;
+      if (typeof v === "object") {
+        for (const f of ["amount", "credit", "value", "quota", "count", "reward", "usage_amount", "points"]) {
+          const n = Number(v[f]);
+          if (Number.isFinite(n) && n >= 0 && n > 0) return n;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+// 同一账号（origin + token 哈希）签到单飞互斥，避免手动按压与自动循环同时写
+const checkinInflight = new Map();
+async function runTabbitCheckin(c) {
+  const now = Date.now();
+  const nextMorning = nextTabbitBjIso(now);
+  if (!c || (!c.token && !c.cookie)) {
+    return { outcome: "inactive", signIn: "kept", until: nextMorning, message: "Tabbit 尚未登录，请先登录后再签到" };
+  }
+  const key = sha256Hex(`${c.origin}|${c.token || c.cookie}`);
+  if (checkinInflight.has(key)) return checkinInflight.get(key);
+
+  const task = (async () => {
+    const failLater = (hours, msg, signIn = "kept") => ({
+      outcome: "failed",
+      signIn,
+      until: new Date(Date.now() + hours * 3600_000).toISOString(),
+      message: msg,
+    });
+    try {
+      // 1. 预查状态
+      let pre;
+      try {
+        pre = await readTabbitSigninStatus(c.origin, c.cookie);
+      } catch (e) {
+        if (e?.status === 401 && e?.explicitAuth) {
+          return { outcome: "failed", signIn: "expired", until: new Date(Date.now() + 2 * 3600_000).toISOString(), message: "Tabbit 登录已失效（401），请重新登录后再签到" };
+        }
+        if (e?.status === 403 || isCaptchaMsg(e?.message)) {
+          return { outcome: "captcha", signIn: "kept", until: new Date(Date.now() + 4 * 3600_000).toISOString(), message: "Tabbit 签到预查触发人机/风控验证，请在官方网页完成验证后手动重试" };
+        }
+        if (e?.status === 429) {
+          const backoff = Math.max(60 * 60_000, parseRetryAfterMs(e?.retryAfter, 60 * 60_000));
+          return { outcome: "failed", signIn: "kept", until: new Date(Date.now() + backoff).toISOString(), message: "Tabbit 签到预查触发限流（429），已退避至少 1 小时后再试" };
+        }
+        return failLater(2, `Tabbit 签到预查失败：${String(e?.message || e).slice(0, 140)}（2 小时后自动重试）`);
+      }
+
+      const row = (pre.status?.results ?? [])[0];
+      if (!row || row.activity_open === false) {
+        return { outcome: "inactive", signIn: "kept", until: nextTabbitBjIso(Date.now()), message: "Tabbit 签到活动当前未开放（已排入次日自动重查）" };
+      }
+      if (row.signed_today === true) {
+        const days = Number(row.signed_days) || undefined;
+        const reward = extractSigninReward(row);
+        return {
+          outcome: "done",
+          signIn: "kept",
+          ...(days ? { streak: days } : {}),
+          ...(reward !== undefined && reward > 0 ? { credit: reward } : {}),
+          until: nextTabbitBjIso(Date.now()),
+          message: `今日已签到${days ? ` · 连续 ${days} 天` : ""}`,
+        };
+      }
+
+      // 2. 拟人延迟 1–2s 后发起一次领取
+      await sleep(1000 + Math.floor(Math.random() * 1000));
+      let claimRes = null;
+      let claimText = "";
+      try {
+        const body = JSON.stringify({ request_no: crypto.randomUUID(), scene_codes: ["desktop_pet"] });
+        const r = await httpFetch(`${c.origin}${SIGNIN_CLAIM_PATH}`, {
+          method: "POST",
+          headers: tabbitCheckinHeaders(c.origin, c.cookie, { "Content-Type": "application/json" }),
+          body,
+          timeoutMs: 25_000,
+        });
+        claimRes = r;
+        const rr = await readJsonSafe(r);
+        claimText = rr.text || "";
+        claimRes.json = rr.json;
+      } catch (e) {
+        return failLater(2, `Tabbit 签到请求网络异常：${String(e?.message || e).slice(0, 120)}（2 小时后自动重试）`);
+      }
+
+      if (claimRes.status === 401) {
+        const authMsg = isExplicitAuthMsg(claimText) || claimRes.json?.detail === "missing bearer token";
+        if (authMsg) {
+          return { outcome: "failed", signIn: "expired", until: new Date(Date.now() + 2 * 3600_000).toISOString(), message: "Tabbit 登录已失效（401），请重新登录后再签到" };
+        }
+      }
+      if (claimRes.status === 403 || isCaptchaMsg(claimText)) {
+        if (isCaptchaMsg(claimText)) {
+          return { outcome: "captcha", signIn: "kept", until: new Date(Date.now() + 4 * 3600_000).toISOString(), message: "Tabbit 签到触发滑块/人机验证，请在官方网页完成验证后手动重试" };
+        }
+        return failLater(4, "Tabbit 签到返回 403（风控或权限限制，登录态保留，4 小时后重试）", "kept");
+      }
+      if (claimRes.status === 429) {
+        const ra = claimRes.headers.get("retry-after");
+        const backoff = Math.max(60 * 60_000, parseRetryAfterMs(ra, 60 * 60_000));
+        return { outcome: "failed", signIn: "kept", until: new Date(Date.now() + backoff).toISOString(), message: "Tabbit 签到触发限流（429），已退避至少 1 小时后再试" };
+      }
+
+      // 3. 领取成功后等 800ms 回查 status 确认 signed_today === true 才报 claimed
+      await sleep(800);
+      const confirm = await readTabbitSigninStatus(c.origin, c.cookie).catch(() => null);
+      const confirmRow = confirm?.status?.results?.[0];
+      const reward = extractSigninReward(confirmRow, claimRes.json?.results?.[0], row);
+      const days = Number(confirmRow?.signed_days ?? claimRes.json?.results?.[0]?.signed_days ?? row?.signed_days) || undefined;
+      if (confirmRow?.signed_today === true) {
+        return {
+          outcome: "claimed",
+          signIn: "kept",
+          ...(reward !== undefined && reward > 0 ? { credit: reward } : {}),
+          ...(days ? { streak: days } : {}),
+          until: nextTabbitBjIso(Date.now()),
+          message: `签到成功${reward ? ` +${reward} 积分` : ""}${days ? ` · 连续 ${days} 天` : ""}`,
+        };
+      }
+      const word = claimRes.json?.results?.[0]?.sign_in_result || `HTTP ${claimRes.status}`;
+      return failLater(2, `Tabbit 签到未确认到账（上游返回 ${String(word).slice(0, 60)}），已保留登录态并安排 2 小时后重查`);
+    } catch (e) {
+      return failLater(2, `Tabbit 签到异常：${String(e?.message || e).slice(0, 140)}（2 小时后自动重试）`);
+    }
+  })().finally(() => { checkinInflight.delete(key); });
+  checkinInflight.set(key, task);
+  return task;
 }
 
 function formatTimeSafe(v) {
@@ -1383,22 +1745,46 @@ async function probeTokenStatus(origin, cookie) {
   try {
     const r = await httpFetch(`${origin}${QUOTA_PATH}`, { headers: baseHeaders(origin, cookie), timeoutMs: 15_000 });
     const text = await r.text().catch(() => "");
-    // 只在非 HTML/WAF 且状态为 401（或 400 JSON 业务拒绝码）时判明确凭证失效；403/429/5xx 一律不算
     const isHtml = /<html|<!doctype html|captcha/i.test(text);
-    const explicitAuthInvalid = r.status === 401 && !isHtml && /请先登录|未登录|token.*(expired|invalid)|登录已过期|请先登陆|unauthorized|invalid_token/i.test(text);
+    const explicitAuthInvalid = r.status === 401 && !isHtml && /请先登录|未登录|token.*(expired|invalid)|登录已过期|请先登陆|unauthorized|invalid_token|missing bearer token/i.test(text);
     return { ok: r.status === 200, status: r.status, text, explicitAuthInvalid };
   } catch (e) {
     return { ok: false, status: 0, networkError: true, error: String(e?.message || e) };
   }
 }
 
-/** 登录时校验：上游配额接口明确 401 才拒绝登录；403/429 等风控限流不误杀有效 JWT。 */
+/** 只读校验 token 归属真实用户：优先 /proxy/v0/user/base-info，失败再试配额接口。 */
+async function verifyTokenForCredential(parsed) {
+  try {
+    const r = await httpFetch(`${parsed.origin}${BASE_INFO_PATH}`, {
+      headers: { ...baseHeaders(parsed.origin, parsed.cookie), Referer: `${parsed.origin}/newtab` },
+      timeoutMs: 12_000,
+    });
+    if (r.status === 401) return { ok: false, reason: "401" };
+    if (r.status === 200) {
+      const txt = await r.text().catch(() => "");
+      if (txt && !/<html|<!doctype/i.test(txt)) return { ok: true, source: "base-info" };
+    }
+  } catch {}
+  const q = await probeTokenStatus(parsed.origin, parsed.cookie);
+  if (q.ok) return { ok: true, source: "quota" };
+  return { ok: false, reason: q.explicitAuthInvalid ? "401" : `status:${q.status}` };
+}
+
+/** 登录时校验：上游明确 401 拒绝登录；网络瞬态/403/429 风控按配额探测结果判定。 */
 async function verifyTokenOrThrow(parsed) {
-  const r = await probeTokenStatus(parsed.origin, parsed.cookie);
-  if (r.status === 401 && r.explicitAuthInvalid) {
-    throw new Error("Tabbit token 未通过上游登录校验（401 请先登录），请确认 Cookie 完整或重新登录后重试");
+  const v = await verifyTokenForCredential(parsed);
+  if (!v.ok && v.reason === "401") {
+    throw new Error("Tabbit token 未通过上游登录校验（401 请先登录），请确认已登录正式账号而非游客态");
   }
-  return r;
+  if (!v.ok) {
+    // 进一步用配额接口确认，兼容 base-info 限流/不可达场景
+    const r = await probeTokenStatus(parsed.origin, parsed.cookie);
+    if (r.status === 401 && r.explicitAuthInvalid) {
+      throw new Error("Tabbit token 未通过上游登录校验（401 请先登录），请确认 Cookie 完整或重新登录后重试");
+    }
+  }
+  return v;
 }
 
 export const _internal = {
@@ -1423,5 +1809,10 @@ export const _internal = {
   signKeyCache,
   setChromeLauncher(fn) { chromeLauncher = fn || ((opts) => launchChromeWindow(opts)); },
   setCdpCookieReader(fn) { cdpCookieReader = fn || cdpDefaultCookieReader; },
+  setCdpPageEvaluator(fn) { cdpPageEvaluator = fn || cdpDefaultEval; },
+  runTabbitCheckin,
+  readTabbitSigninStatus,
+  LOGIN_URLS,
+  ORIGINS,
   clearCaches() { signKeyCache.clear(); signKeyInflight.clear(); modelCatalogCache.clear(); refreshInflight.clear(); masterKeyCache.clear(); },
 };
