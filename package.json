@@ -1,0 +1,16 @@
+{
+  "name": "magpie-plugin-tabbit",
+  "version": "1.0.0",
+  "description": "Magpie provider plugin for Tabbit (pure Node/Bun built-ins, isolated Google Chrome login)",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "icon": "data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2064%2064%22%20width%3D%2264%22%20height%3D%2264%22%3E%3Crect%20x%3D%224%22%20y%3D%224%22%20width%3D%2256%22%20height%3D%2256%22%20rx%3D%2216%22%20fill%3D%22%23ff6a00%22/%3E%3Cpath%20d%3D%22M18%2020h28c3.3%200%206%202.7%206%206v14c0%203.3-2.7%206-6%206H30l-10%208v-8h-2c-3.3%200-6-2.7-6-6V26c0-3.3%202.7-6%206-6z%22%20fill%3D%22%23fff%22/%3E%3Cpath%20d%3D%22M34%2024l-7%2011h6l-2%207%208-12h-6l1-6z%22%20fill%3D%22%23ff6a00%22/%3E%3C/svg%3E",
+  "magpie": {
+    "icon": "data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2064%2064%22%20width%3D%2264%22%20height%3D%2264%22%3E%3Crect%20x%3D%224%22%20y%3D%224%22%20width%3D%2256%22%20height%3D%2256%22%20rx%3D%2216%22%20fill%3D%22%23ff6a00%22/%3E%3Cpath%20d%3D%22M18%2020h28c3.3%200%206%202.7%206%206v14c0%203.3-2.7%206-6%206H30l-10%208v-8h-2c-3.3%200-6-2.7-6-6V26c0-3.3%202.7-6%206-6z%22%20fill%3D%22%23fff%22/%3E%3Cpath%20d%3D%22M34%2024l-7%2011h6l-2%207%208-12h-6l1-6z%22%20fill%3D%22%23ff6a00%22/%3E%3C/svg%3E"
+  },
+  "license": "MIT"
+}
