@@ -436,8 +436,13 @@ function tbParseCallJson(raw, toolNames) {
   if (!tbIsPlainObject(obj)) return null;
   if (tbIsPlainObject(obj.tool_call) && typeof obj.name !== "string") obj = obj.tool_call;
   if (typeof obj.name !== "string") return null;
-  const name = obj.name.trim();
-  if (!toolNames || !toolNames.has(name)) return null;
+  let name = obj.name.trim();
+  if (!toolNames || !toolNames.has(name)) {
+    let found = null;
+    if (toolNames) for (const tn of toolNames) { if (String(tn).toLowerCase() === name.toLowerCase()) { found = tn; break; } }
+    if (!found) return null;
+    name = found;
+  }
   let args = obj.arguments;
   if (args === undefined || args === null) args = {};
   if (typeof args === "string") {
