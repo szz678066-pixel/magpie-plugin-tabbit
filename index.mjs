@@ -245,22 +245,18 @@ function parseModelRows(payload) {
   return Array.isArray(candidates) ? candidates : [];
 }
 
-function accessLabel(t) {
-  if (t === "free_unlimited") return "免费无限";
-  if (t === "free_metered") return "免费计量";
-  if (t === "premium_only") return "Pro 专属";
-  return "";
+function stripModelAccessSuffix(s) {
+  return String(s || "").replace(/[（(]\s*(?:免费计量|Pro 专属)\s*[)）]/g, "").trim();
 }
 
 function rowToModel(m, prev) {
   const id = String(m.display_name || m.model_key || m.name || m.id || "").trim();
   if (!id) return null;
-  const access = accessLabel(m.model_access_type);
   const context = Number(m.context_window || m.max_context || prev?.limit?.context || 200000);
   return {
     ...(prev || {}),
     id,
-    name: access ? `${id}（${access}）` : id,
+    name: stripModelAccessSuffix(id),
     limit: { context, output: Number(prev?.limit?.output || 32768) },
     reasoning: Boolean(m.support_thinking ?? prev?.reasoning ?? false),
     capabilities: {
@@ -1059,7 +1055,12 @@ export async function TabbitPlugin(_input, _options) {
     provider: {
       id: PROVIDER_ID,
       async models(p, { auth, signal } = {}) {
-        const fallback = { ...STATIC_MODELS, ...(p?.models || {}) };
+        const fallback = Object.fromEntries(
+          Object.entries({ ...STATIC_MODELS, ...(p?.models || {}) }).map(([k, v]) => [
+            k,
+            v && typeof v === "object" ? { ...v, ...(v.name ? { name: stripModelAccessSuffix(v.name) } : {}) } : v,
+          ]),
+        );
         if (!auth?.access && !auth?.refresh && !auth?.metadata?.cookie) return p?.models || STATIC_MODELS;
         try {
           const c = cookieFromAuth(auth);
@@ -1427,10 +1428,10 @@ export async function TabbitPlugin(_input, _options) {
               signinWindow = { name: "每日签到", aside: true, display: "签到活动当前未开放（已开启稍后自动重查）" };
             } else if (row.signed_today === true) {
               const days = Number(row.signed_days) || 0;
-              signinWindow = { name: "每日签到", aside: true, display: `今日已签${days > 0 ? ` · 连续 ${days} 天` : " ✓"}` };
+              signinWindow = { name: "每日签到", aside: true, display: `今日已签 · 连续 ${days} 天` };
             } else {
               const days = Number(row.signed_days) || 0;
-              signinWindow = { name: "每日签到", aside: true, display: `今日未签（已连续 ${days} 天，可点击下方「立即签到」）` };
+              signinWindow = { name: "每日签到", aside: true, display: `今日未签 · 连续 ${days} 天` };
             }
           } else if (ciRes.e?.status === 401) {
             signinWindow = { name: "每日签到", aside: true, display: "登录已失效（401），请重新登录后签到" };
@@ -1457,34 +1458,27 @@ export async function TabbitPlugin(_input, _options) {
 
             const available = json?.available;
             const cycleEnd = json?.current_cycle_end || json?.cycle_end || json?.reset_at;
-            const planText = json?.plan || json?.tier || json?.membership || json?.subscription || "";
-            if (typeof available === "boolean") {
-              windows.push({
-                name: "周期配额状态",
-                aside: true,
-                display: available
-                  ? `配额可用${cycleEnd ? `（周期截止 ${formatTimeSafe(cycleEnd)}）` : ""}`
-                  : "当前周期配额已用尽",
-              });
-            }
-            windows.push({
-              name: "额度说明",
-              aside: true,
-              display: "Default 模型为免费无限；其余免费计量模型按周期配额扣减，每日签到活动奖励以签到结果为准",
-            });
-            if (catalogCount) {
-              windows.push({
-                name: "可用模型目录",
-                aside: true,
-                display: `共 ${catalogCount} 个模型（其中免费无限模型 ${unlimitedCount} 个）`,
-              });
-            }
-            if (planText) {
-              windows.push({ name: "会员计划", aside: true, display: `${translatePlanText(planText)}` });
-            }
+            const cycleShort = formatMonthDaySafe(cycleEnd);
+            const cycleFull = formatMinuteSafe(cycleEnd);
+            const planText = json?.plan || json?.tier || json?.membership || json?.subscription || json?.member_level || "";
+            const quotaDisplay = available === true
+              ? `配额可用${cycleFull ? ` · 截止 ${cycleFull}` : ""}`
+              : available === false
+                ? `配额已用尽${cycleFull ? ` · 截止 ${cycleFull}` : ""}`
+                : `周期配额已查询${cycleFull ? ` · 截止 ${cycleFull}` : ""}`;
+            windows.push({ name: "周期配额", aside: true, display: quotaDisplay });
+            const otherCount = Math.max(0, catalogCount - unlimitedCount);
+            const modelNote = catalogCount
+              ? `Default 免费无限 · 其余 ${otherCount} 个按周期/会员计量（共 ${catalogCount} 个）`
+              : "Default 免费无限 · 其余模型按周期/会员规则计量";
+            windows.push({ name: "模型说明", aside: true, display: modelNote.slice(0, 60) });
             return {
-              plan: planText ? translatePlanText(planText) : "Tabbit 套餐",
-              balance: typeof available === "boolean" ? (available ? "周期配额可用" : "周期配额已用尽") : `周期配额已查询${cycleEnd ? `（截止 ${formatTimeSafe(cycleEnd)}）` : ""}`,
+              plan: formatPlanBadge(planText),
+              balance: available === true
+                ? (cycleShort ? `配额可用 · 至 ${cycleShort}` : "周期配额可用")
+                : available === false
+                  ? "周期配额已用尽"
+                  : `周期配额已查询${cycleShort ? ` · 至 ${cycleShort}` : ""}`,
               signIn: "kept",
               windows,
               actions,
@@ -1537,9 +1531,48 @@ export async function TabbitPlugin(_input, _options) {
   };
 }
 
+function formatPlanBadge(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "免费版";
+  if (/free|免费/i.test(s)) return "免费版";
+  if (/^tabbit(\s*套餐)?$/i.test(s)) return "免费版";
+  if (/pro[\s_]*(\+|plus)/i.test(s)) return "Pro+ 会员";
+  if (/(^|[^a-z])pro([^a-z]|$)/i.test(s)) return "Pro 会员";
+  const t = translatePlanText(s);
+  return t && t !== "Tabbit 套餐" ? t : "免费版";
+}
+
+function toDateSafe(v) {
+  if (v === undefined || v === null || v === "") return null;
+  const d = typeof v === "number" ? new Date(v < 1e12 ? v * 1000 : v) : new Date(v);
+  return Number.isFinite(d.getTime()) ? d : null;
+}
+
+function formatMonthDaySafe(v) {
+  const d = toDateSafe(v);
+  if (!d) return "";
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Shanghai", month: "numeric", day: "numeric" }).formatToParts(d);
+  const m = Number(parts.find((p) => p.type === "month")?.value || 0);
+  const day = Number(parts.find((p) => p.type === "day")?.value || 0);
+  return m && day ? `${m}/${day}` : "";
+}
+
+function formatMinuteSafe(v) {
+  const d = toDateSafe(v);
+  if (!d) return "";
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Shanghai", hour12: false,
+    year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+  }).formatToParts(d);
+  const get = (t) => parts.find((p) => p.type === t)?.value || "";
+  const y = Number(get("year")), m = Number(get("month")), day = Number(get("day"));
+  const hh = get("hour") === "24" ? "00" : get("hour"), mm = get("minute");
+  return y && m && day ? `${y}/${m}/${day} ${hh}:${mm}` : "";
+}
+
 function translatePlanText(raw) {
   const s = String(raw || "").trim();
-  if (!s) return "Tabbit 套餐";
+  if (!s) return "免费版";
   if (/^[a-z_ -]+$/i.test(s)) {
     const map = { free: "免费版", pro: "专业版", plus: "进阶版", max: "旗舰版", premium: "高级会员", standard: "标准版", basic: "基础版", enterprise: "企业版", team: "团队版", trial: "试用版" };
     return map[s.toLowerCase()] || `套餐 ${s}`;
@@ -1576,6 +1609,15 @@ function tabbitCheckinHeaders(origin, cookie, extra = {}) {
   return { ...baseHeaders(origin, cookie, "/newtab"), Accept: "application/json", ...extra };
 }
 
+const SIGNIN_STATUS_CACHE_TTL_MS = 5 * 60_000;
+const signinStatusCache = new Map();
+
+function writeSigninStatusCache(origin, cookie, status) {
+  if (!status || typeof status !== "object") return;
+  const key = `${origin}|${sha256Hex(String(cookie || "")).slice(0, 32)}`;
+  signinStatusCache.set(key, { at: Date.now(), status });
+}
+
 async function readTabbitSigninStatus(origin, cookie) {
   const r = await httpFetch(`${origin}${SIGNIN_STATUS_PATH}`, {
     method: "GET",
@@ -1595,6 +1637,7 @@ async function readTabbitSigninStatus(origin, cookie) {
   if (!r.ok) {
     throw Object.assign(new Error(text.slice(0, 160) || `HTTP ${r.status}`), { status: r.status });
   }
+  writeSigninStatusCache(origin, cookie, json);
   return { raw: json, status: json };
 }
 
@@ -1658,6 +1701,7 @@ async function runTabbitCheckin(c) {
         return { outcome: "inactive", signIn: "kept", until: nextTabbitBjIso(Date.now()), message: "Tabbit 签到活动当前未开放（已排入次日自动重查）" };
       }
       if (row.signed_today === true) {
+        writeSigninStatusCache(c.origin, c.cookie, pre.status);
         const days = Number(row.signed_days) || undefined;
         const reward = extractSigninReward(row);
         return {
@@ -1715,6 +1759,7 @@ async function runTabbitCheckin(c) {
       const reward = extractSigninReward(confirmRow, claimRes.json?.results?.[0], row);
       const days = Number(confirmRow?.signed_days ?? claimRes.json?.results?.[0]?.signed_days ?? row?.signed_days) || undefined;
       if (confirmRow?.signed_today === true) {
+        if (confirm?.status) writeSigninStatusCache(c.origin, c.cookie, confirm.status);
         return {
           outcome: "claimed",
           signIn: "kept",
@@ -1814,5 +1859,5 @@ export const _internal = {
   readTabbitSigninStatus,
   LOGIN_URLS,
   ORIGINS,
-  clearCaches() { signKeyCache.clear(); signKeyInflight.clear(); modelCatalogCache.clear(); refreshInflight.clear(); masterKeyCache.clear(); },
+  clearCaches() { signKeyCache.clear(); signKeyInflight.clear(); modelCatalogCache.clear(); refreshInflight.clear(); masterKeyCache.clear(); signinStatusCache.clear(); },
 };
