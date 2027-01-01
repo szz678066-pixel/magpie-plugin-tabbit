@@ -44,7 +44,7 @@ const LOGIN_URLS = {
 
 // 静态兜底模型目录（未登录或目录接口暂时不可用时供模型选择器展示）
 const STATIC_MODELS = {
-  Default: { name: "Default（免费无限自动路由）", limit: { context: 200000, output: 32768 } },
+  Default: { name: "Default（免费无限自动路由）", free: true, limit: { context: 200000, output: 32768 } },
   "Kimi-K3.2-Flash": { name: "Kimi-K3.2-Flash", limit: { context: 1000000, output: 32768 } },
   "DeepSeek-V4.1-Flash-1214": { name: "DeepSeek-V4.1-Flash-1214", limit: { context: 200000, output: 32768 } },
   "GLM-5.4": { name: "GLM-5.4", limit: { context: 1000000, output: 32768 } },
@@ -270,10 +270,12 @@ function rowToModel(m, prev) {
   const id = String(m.display_name || m.model_key || m.name || m.id || "").trim();
   if (!id) return null;
   const context = Number(m.context_window || m.max_context || prev?.limit?.context || 200000);
+  const isFree = m.model_access_type === "free_unlimited" || prev?.free === true;
   return {
     ...(prev || {}),
     id,
     name: stripModelAccessSuffix(id),
+    ...(isFree ? { free: true } : {}),
     limit: { context, output: Number(prev?.limit?.output || 32768) },
     reasoning: Boolean(m.support_thinking ?? prev?.reasoning ?? false),
     capabilities: {
@@ -1442,7 +1444,7 @@ export async function TabbitPlugin(_input, _options) {
             v && typeof v === "object" ? { ...v, ...(v.name ? { name: stripModelAccessSuffix(v.name) } : {}) } : v,
           ]),
         );
-        if (!auth?.access && !auth?.refresh && !auth?.metadata?.cookie) return p?.models || STATIC_MODELS;
+        if (!auth?.access && !auth?.refresh && !auth?.metadata?.cookie) return fallback;
         try {
           const c = cookieFromAuth(auth);
           if (!c.cookie) return fallback;
