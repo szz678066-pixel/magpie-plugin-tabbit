@@ -77,19 +77,36 @@ function signHeaders(bodyStr, signKey = DEFAULT_SIGN_KEY) {
 }
 
 /** Pro 指纹 unique-uuid（index 5 为默认浏览器标记位 '1'，缺了该位 premium 模型会报 492）。 */
-function makeProUuid() {
+function makeProUuid(seed = "") {
+  // 按账号固定派生持久 Pro 指纹（index 5 固定 '1' 保留 premium 兼容），杜绝每次请求随机 UUID 与固定哈希矛盾
+  const effSeed = seed || "fallback-static-account";
+  const h = crypto.createHash("sha256").update("tabbit-pro-uuid-v2|" + String(effSeed)).digest("hex");
   const hex = "0123456789abcdef";
-  const tsPositions = [2, 7, 11, 14, 18, 21, 25, 28];
-  const ts = Math.floor(Date.now() / 1000).toString(16).padStart(8, "0").slice(-8);
-  const tsMap = new Map(tsPositions.map((p, i) => [p, ts[i]]));
-  const others = hex.replace("1", "");
-  let out = "";
-  for (let i = 0; i < 32; i++) {
-    if (i === 5) out += "1";
-    else if (tsMap.has(i)) out += tsMap.get(i);
-    else out += i % 2 ? others[crypto.randomInt(0, others.length)] : hex[crypto.randomInt(0, 16)];
-  }
+  const chars = h.slice(0, 32).split("").map((c) => (hex.includes(c) ? c : "a"));
+  chars[5] = "1";
+  const out = chars.join("");
   return `${out.slice(0, 8)}-${out.slice(8, 12)}-${out.slice(12, 16)}-${out.slice(16, 20)}-${out.slice(20, 32)}`;
+}
+
+function accountFingerprintSeed(cookie) {
+  // 用 cookie 里的用户 ID / JWT sub（同号跨刷新稳定）派生设备与指纹，不同账号互不关联
+  const ck = String(cookie || "");
+  try {
+    for (const part of ck.split(/[;\s]+/)) {
+      const tok = part.includes("=") ? part.slice(part.indexOf("=") + 1) : part;
+      if (tok.startsWith("eyJ") && tok.split(".").length >= 2) {
+        const p = tok.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+        const payload = JSON.parse(Buffer.from(p + "=".repeat((4 - (p.length % 4)) % 4), "base64").toString("utf8"));
+        const id = payload.sub || payload.id || payload.user_id || payload.uid;
+        if (id) return "uid:" + String(id);
+      }
+    }
+  } catch {}
+  for (const k of ["user_id", "uid", "userId", "account_id"]) {
+    const m = ck.match(new RegExp("(?:^|;\\s*)" + k + "=([^;]+)"));
+    if (m) return "ck:" + k + ":" + m[1];
+  }
+  return "ckhash:" + sha256Hex(ck.replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "")).slice(0, 32);
 }
 
 function baseHeaders(origin, cookie, refererPath = "/newtab") {
@@ -102,7 +119,7 @@ function baseHeaders(origin, cookie, refererPath = "/newtab") {
     Referer: `${origin}${refererPath}`,
     "x-req-ctx": REQ_CTX,
     "trace-id": crypto.randomUUID(),
-    "unique-uuid": makeProUuid(),
+    "unique-uuid": makeProUuid(accountFingerprintSeed(cookie)),
   };
 }
 
@@ -655,7 +672,7 @@ function errorResponseFromUpstream(status, bodyText, headers = {}) {
   const outHeaders = { "Content-Type": "application/json" };
   const upstreamRa = headers?.get?.("retry-after");
   if (status === 429) {
-    outHeaders["Retry-After"] = upstreamRa || "3600";
+    outHeaders["Retry-After"] = upstreamRa || "20";
     outHeaders["X-Magpie-Sign-In"] = "kept";
     return new Response(JSON.stringify({ error: { message: `Tabbit 限流/配额耗尽（429）：${rawText.slice(0, 160)}`, type: "rate_limit_error", code: 429 } }), { status: 429, headers: outHeaders });
   }
@@ -664,7 +681,7 @@ function errorResponseFromUpstream(status, bodyText, headers = {}) {
   if (status === 403 || status === 503 && isHtml) {
     if (isHtml || isWaf) {
       outHeaders["X-Magpie-Sign-In"] = "kept";
-      outHeaders["Retry-After"] = upstreamRa || "600";
+      outHeaders["Retry-After"] = upstreamRa || "120";
       return new Response(JSON.stringify({ error: { message: `Tabbit 上游风控/人机验证拦截（HTTP ${status}），登录态保留，请稍后或手动网页验证后再试`, type: "rate_limit_error", code: status } }), { status: 503, headers: outHeaders });
     }
     outHeaders["X-Magpie-Sign-In"] = "kept";
@@ -679,7 +696,39 @@ function errorResponseFromUpstream(status, bodyText, headers = {}) {
   return new Response(JSON.stringify({ error: { message: `Tabbit 上游返回 HTTP ${status}：${rawText.slice(0, 200)}`, type: "upstream_error", code: status } }), { status: status >= 400 ? status : 502, headers: outHeaders });
 }
 
-function openaiCompletionJson(model, content, reasoning, toolOpts = null) {
+function estTokens(text) {
+  const s = String(text || "");
+  if (!s) return 0;
+  let cjk = 0, other = 0;
+  for (const ch of s) {
+    if (ch.codePointAt(0) >= 0x2e80) cjk++;
+    else other++;
+  }
+  return Math.max(1, Math.ceil(cjk + other / 4));
+}
+function extractEventUsage(ev) {
+  const raw = typeof ev?.data === "string" ? ev.data : "";
+  if (!raw || raw === "[DONE]") return null;
+  let j = null;
+  try { j = JSON.parse(raw); } catch { return null; }
+  const cands = [j?.usage, j?.payload?.usage, j?.data?.usage, j?.payload?.token_usage, j?.data?.token_usage, j?.message?.usage, j?.payload?.message?.usage];
+  for (const c of cands) {
+    if (!c || typeof c !== "object") continue;
+    const pt = Number(c.prompt_tokens ?? c.input_tokens ?? c.inputTokens ?? 0) || 0;
+    const ct = Number(c.completion_tokens ?? c.output_tokens ?? c.outputTokens ?? 0) || 0;
+    const cr = Number(c.cached_tokens ?? c.cache_read_input_tokens ?? 0) || 0;
+    if (pt > 0 || ct > 0) return { prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct, prompt_tokens_details: { cached_tokens: cr } };
+  }
+  return null;
+}
+function normTbUsage(raw, estIn, estOut = 1) {
+  const u = raw || {};
+  const pt = Number(u.prompt_tokens || 0) > 0 ? Number(u.prompt_tokens) : Math.max(1, estIn);
+  const ct = Number(u.completion_tokens || 0) > 0 ? Number(u.completion_tokens) : Math.max(1, estOut);
+  return { prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct, prompt_tokens_details: { cached_tokens: Number(u.prompt_tokens_details?.cached_tokens || 0) || 0 } };
+}
+
+function openaiCompletionJson(model, content, reasoning, toolOpts = null, usageRaw = null, estIn = 1) {
   let outContent = content;
   let toolCalls = null;
   let finish = "stop";
@@ -706,18 +755,19 @@ function openaiCompletionJson(model, content, reasoning, toolOpts = null) {
       },
       finish_reason: finish,
     }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: normTbUsage(usageRaw, estIn, estTokens(String(content || "") + String(reasoning || ""))),
   };
 }
 
-function openaiSseResponse(model, chunkIterator, toolOpts = null) {
+function openaiSseResponse(model, chunkIterator, toolOpts = null, usageHint = null) {
   const allowTools = Boolean(toolOpts?.allowTools);
   const parser = allowTools ? createToolStreamParser(toolOpts.toolNames) : null;
   const enc = new TextEncoder();
   const id = `chatcmpl-${crypto.randomUUID().replace(/-/g, "")}`;
   const created = Math.floor(Date.now() / 1000);
-  const frame = (delta, finish_reason = null) =>
-    `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+  const estIn = Number(usageHint?.estIn || 1) || 1;
+  const frame = (delta, finish_reason = null, usage = undefined) =>
+    `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason }], ...(usage ? { usage } : {}) })}\n\n`;
   const stream = new ReadableStream({
     async start(controller) {
       let sawTool = false;
@@ -732,19 +782,25 @@ function openaiSseResponse(model, chunkIterator, toolOpts = null) {
           }
         }
       };
+      let outChars = 0;
       try {
-        controller.enqueue(enc.encode(frame({ role: "assistant" })));
+        controller.enqueue(enc.encode(frame({ role: "assistant" }, null, { prompt_tokens: estIn, completion_tokens: 0, total_tokens: estIn })));
         for await (const piece of chunkIterator) {
+          if (piece?.usageOnly) continue;
           if (piece.reasoning) {
+            outChars += piece.reasoning.length;
             controller.enqueue(enc.encode(frame({ reasoning_content: piece.reasoning })));
           }
           if (piece.content) {
+            outChars += piece.content.length;
             if (parser) emitEvents(parser.push(piece.content));
             else controller.enqueue(enc.encode(frame({ content: piece.content })));
           }
         }
         if (parser) emitEvents(parser.end());
-        controller.enqueue(enc.encode(frame({}, sawTool ? "tool_calls" : "stop")));
+        const u = normTbUsage(usageHint?.box?.usage, estIn, Math.ceil(outChars / 3));
+        controller.enqueue(enc.encode(frame({}, sawTool ? "tool_calls" : "stop", u)));
+        controller.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [], usage: u })}\n\n`));
         controller.enqueue(enc.encode("data: [DONE]\n\n"));
       } catch (e) {
         controller.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: String(e?.message || e).slice(0, 300), type: "upstream_error" } })}\n\n`));
@@ -936,7 +992,7 @@ async function openTabbitChat({ origin, cookie, model, prompt, signal }) {
   // 2. join SSE 并等待 snapshot_end
   const joinBody = JSON.stringify({
     page_instance_id: crypto.randomUUID(),
-    device_id_hash: sha256Hex("magpie-plugin-tabbit"),
+    device_id_hash: sha256Hex("tabbit-device-v2|" + accountFingerprintSeed(cookie)),
     surface: "session",
     supports_run_retry: true,
     last_event_id: null,
@@ -968,8 +1024,8 @@ async function openTabbitChat({ origin, cookie, model, prompt, signal }) {
   const queue = makeAsyncQueue();
   pump = pumpSseStream(joinRes, queue, signal);
 
-  // 等待 snapshot_end（15s 超时则继续尝试，某些站点可能不推该事件）
-  const snapshotDeadline = Date.now() + 15_000;
+  // 等待 snapshot_end 仅作短缓冲（1200ms 上限，部分站点不推该事件，绝不死等 15s 拖慢首字）
+  const snapshotDeadline = Date.now() + 1200;
   let snapshotSeen = false;
   while (!snapshotSeen && Date.now() < snapshotDeadline) {
     const remain = snapshotDeadline - Date.now();
@@ -984,8 +1040,8 @@ async function openTabbitChat({ origin, cookie, model, prompt, signal }) {
   const mkRunBody = (selectedModel) => JSON.stringify({
     client_run_id: cid,
     client_message_id: cid,
-    agent_plan_mode_enabled: true,
-    supports_user_input_cards: true,
+    agent_plan_mode_enabled: false,
+    supports_user_input_cards: false,
     input_payload: {
       task_name: "chat",
       content: prompt,
@@ -996,6 +1052,8 @@ async function openTabbitChat({ origin, cookie, model, prompt, signal }) {
       page_info_list: [],
       is_mobile: false,
       agent_mode: false,
+      plan_mode: false,
+      enable_skills: false,
       thinking: "low",
     },
   });
@@ -1032,6 +1090,7 @@ async function openTabbitChat({ origin, cookie, model, prompt, signal }) {
   try { runId = JSON.parse(runsText)?.run_id || cid; } catch {}
 
   // 4. 组装增量消费迭代器（含超时与事件终态检测）
+  const usageBox = {};
   const chunks = (async function* () {
     const deadline = Date.now() + 150_000;
     try {
@@ -1043,6 +1102,8 @@ async function openTabbitChat({ origin, cookie, model, prompt, signal }) {
         const ev = next?.value;
         if (!ev) continue;
         ev.expectedRunId = runId;
+        const evUsage = extractEventUsage(ev);
+        if (evUsage && (!usageBox.usage || (evUsage.prompt_tokens > 0))) usageBox.usage = evUsage;
         const term = isTerminalEvent(ev);
         if (term.failed) {
           const low = String(term.detail).toLowerCase();
@@ -1061,7 +1122,7 @@ async function openTabbitChat({ origin, cookie, model, prompt, signal }) {
     }
   })();
 
-  return { chunks };
+  return { chunks, usageBox };
 }
 
 /** v1 回退：POST /api/v1/chat/completion（SSE message_chunk）。 */
@@ -1123,7 +1184,7 @@ async function openV1Fallback({ origin, cookie, signKey, model, prompt, signal, 
       cleanupRooms(origin, cookie, [sessionId]).catch(() => {});
     }
   })();
-  return { chunks };
+  return { chunks, usageBox };
 }
 
 // ---------- 本机 Tabbit 浏览器 Cookie 只读解密 ----------
@@ -1704,8 +1765,10 @@ export async function TabbitPlugin(_input, _options) {
             try {
               const result = await openTabbitChat({ origin: c.origin, cookie: c.cookie, model, prompt, signal: init.signal });
               if (result instanceof Response) return result;
+              const estIn = estTokens(prompt);
+              const usageHint = { box: result.usageBox || {}, estIn };
               return wantsStream
-                ? openaiSseResponse(chat.model || model, result.chunks, toolOpts)
+                ? openaiSseResponse(chat.model || model, result.chunks, toolOpts, usageHint)
                 : await (async () => {
                     let text = "";
                     let reasoning = "";
@@ -1717,10 +1780,12 @@ export async function TabbitPlugin(_input, _options) {
                     if (!text.trim() && !reasoning.trim()) {
                       return new Response(JSON.stringify({ error: { message: "Tabbit 返回了空回复", type: "upstream_error" } }), { status: 502, headers: { "Content-Type": "application/json" } });
                     }
-                    return new Response(JSON.stringify(openaiCompletionJson(chat.model || model, text, reasoning, toolOpts)), { status: 200, headers: { "Content-Type": "application/json" } });
+                    return new Response(JSON.stringify(openaiCompletionJson(chat.model || model, text, reasoning, toolOpts, result.usageBox?.usage, estIn)), { status: 200, headers: { "Content-Type": "application/json" } });
                   })();
             } catch (e) {
-              return new Response(JSON.stringify({ error: { message: `Tabbit 请求失败：${String(e?.message || e).slice(0, 300)}`, type: "upstream_error" } }), { status: 502, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" } });
+              const st = Number(e?.status || 502);
+              if (st === 429 || st === 401 || st === 403) return errorResponseFromUpstream(st, String(e?.message || e), e?.headers || {});
+              return new Response(JSON.stringify({ error: { message: `Tabbit 请求失败：${String(e?.message || e).slice(0, 200)}`, type: "upstream_error" } }), { status: 503, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept", "Retry-After": "10" } });
             }
           },
         };
