@@ -44,12 +44,15 @@ const LOGIN_URLS = {
 
 // 静态兜底模型目录（未登录或目录接口暂时不可用时供模型选择器展示）
 const STATIC_MODELS = {
-  Default: { name: "Default（免费无限自动路由）", free: true, limit: { context: 1000000, output: 131072 } },
+  Default: { name: "Default（免费无限自动路由）", free: true, tag: "免费", limit: { context: 1000000, output: 131072 } },
   "Kimi-K3.2-Flash": { name: "Kimi-K3.2-Flash", limit: { context: 1000000, output: 131072 } },
   "DeepSeek-V4.1-Flash-1214": { name: "DeepSeek-V4.1-Flash-1214", limit: { context: 1000000, output: 131072 } },
   "GLM-5.4": { name: "GLM-5.4", limit: { context: 1000000, output: 131072 } },
-  "Qwen4-Max": { name: "Qwen4-Max", limit: { context: 1000000, output: 262144 } },
+  "Qwen4-Max": { name: "Qwen4-Max", premium: true, tag: "需付费", limit: { context: 1000000, output: 262144 } },
   "GLM-5.3-Flash": { name: "GLM-5.3-Flash", limit: { context: 1000000, output: 131072 } },
+  "Kimi-K3.1-Pro": { name: "Kimi-K3.1-Pro", premium: true, tag: "需付费", limit: { context: 1000000, output: 131072 } },
+  "MiniMax-M4": { name: "MiniMax-M4", premium: true, tag: "需付费", limit: { context: 1000000, output: 131072 } },
+  "Kimi-K3": { name: "Kimi-K3", premium: true, tag: "需付费", limit: { context: 1000000, output: 131072 } },
 };
 
 function dataDir() {
@@ -264,12 +267,16 @@ function rowToModel(m, prev) {
   const id = String(m.display_name || m.model_key || m.name || m.id || "").trim();
   if (!id) return null;
   const context = Number(m.context_window || m.max_context || m.contextWindow) || Number(prev?.limit?.context) || 1000000;
-  const isFree = m.model_access_type === "free_unlimited" || prev?.free === true;
+  const access = String(m.model_access_type || m.access || prev?.access || "").toLowerCase();
+  const isFree = access === "free_unlimited" || prev?.free === true;
+  const isPremium = access === "premium_only" || access === "pro_only" || prev?.premium === true;
   return {
     ...(prev || {}),
     id,
     name: stripModelAccessSuffix(id),
     ...(isFree ? { free: true } : {}),
+    ...(isPremium ? { premium: true } : {}),
+    tag: isPremium ? "需付费" : isFree ? "免费" : undefined,
     limit: { context, output: Number(m.max_output_tokens || m.output || prev?.limit?.output) || 131072 },
     reasoning: Boolean(m.support_thinking ?? prev?.reasoning ?? false),
     capabilities: {
