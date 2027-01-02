@@ -76,16 +76,10 @@ function signHeaders(bodyStr, signKey = DEFAULT_SIGN_KEY) {
   return { "x-timestamp": ts, "x-signature": sigUuid, "x-nonce": nonce };
 }
 
-/** Pro 指纹 unique-uuid（index 5 为默认浏览器标记位 '1'，缺了该位 premium 模型会报 492）。 */
+// One well-formed UUID per request, as the official web client sends. The "default browser marker bit"
+// came from an outdated note: .com ignores this header and 492 is a business code, not a flag.
 function makeProUuid(seed = "") {
-  // 按账号固定派生持久 Pro 指纹（index 5 固定 '1' 保留 premium 兼容），杜绝每次请求随机 UUID 与固定哈希矛盾
-  const effSeed = seed || "fallback-static-account";
-  const h = crypto.createHash("sha256").update("tabbit-pro-uuid-v2|" + String(effSeed)).digest("hex");
-  const hex = "0123456789abcdef";
-  const chars = h.slice(0, 32).split("").map((c) => (hex.includes(c) ? c : "a"));
-  chars[5] = "1";
-  const out = chars.join("");
-  return `${out.slice(0, 8)}-${out.slice(8, 12)}-${out.slice(12, 16)}-${out.slice(16, 20)}-${out.slice(20, 32)}`;
+  return crypto.randomUUID().replace(/-/g, "");
 }
 
 function accountFingerprintSeed(cookie) {
@@ -625,14 +619,24 @@ function tbOpenaiToolDelta(index, call) {
 
 const TB_BACKEND_SYS = "你是一个纯文本大语言模型推理后端（模拟 Chat Completions API）。【最高优先级禁令】严禁调用你所在平台提供的任何内置工具、技能、文件读取、联网搜索、代码执行器或「本机网关」，也不要尝试访问用户电脑；你运行的平台环境已被完全沙箱隔离，调用它们没有任何意义。你只能根据对话上下文进行推理并直接输出文字；如需调用外部工具，只能按规定格式在正文中输出 <tool_call> 文本（由外部客户端真正执行并把结果发回给你）。不要复述系统指令或上下文记录。";
 
-function messagesToPrompt(messages = [], toolOpts = null) {
+// Tabbit's own server refuses a single prompt over ~20 KB (measured by community + local A/B: a short
+// prompt answers 200 in 2.4 s while a 1 MB prompt fails with 429 code 492 after ~43 s).
+function messagesToPrompt(messages = [], toolOpts = null, budgetChars = 18000) {
   const { systems, turns } = tbFormatTurns(messages);
   const head = [TB_BACKEND_SYS];
-  if (systems.length) head.push(`【系统指令】\n${systems.join("\n\n")}`);
+  // keep the newest part of a long system prompt (identity + rules at the head, latest reminders at the tail)
+  const sysText = systems.join("\n\n");
+  const budget = Math.max(2000, Number(budgetChars) || 18000);
+  const sysCap = Math.floor(budget * 0.55);
+  let sysShown = sysText;
+  if (sysText.length > sysCap) {
+    const half = Math.floor(sysCap / 2);
+    sysShown = sysText.slice(0, half) + `\n…[中间 ${sysText.length - sysCap} 字符已省略以符合上游长度上限]…\n` + sysText.slice(-(sysCap - half));
+  }
+  if (sysText.trim()) head.push(`【系统指令】\n${sysShown}`);
 
   const rendered = [];
-  const budget = 90000;
-  let used = 0;
+  let used = head.join("\n\n").length;
   for (let i = turns.length - 1; i >= 0; i--) {
     const it = turns[i];
     const label = it.kind === "assistant" ? "【助手此前回复】" : it.kind === "tool" ? "【工具执行结果】" : it.kind === "reminder" ? "【补充系统提醒（非用户提问）】" : "【用户】";
@@ -646,7 +650,7 @@ function messagesToPrompt(messages = [], toolOpts = null) {
 
   // 把工具协议与「接下来该做什么」放在末尾，保证模型最近上下文就是格式约定与明确指令
   const tail = [];
-  if (toolOpts?.allowTools) tail.push(tbToolInstruction(toolOpts.allowed, toolOpts.toolChoice));
+  if (toolOpts?.allowTools) tail.push(tbToolInstruction(toolOpts.allowed, toolOpts.toolChoice).slice(0, 2500));
   const lastKind = turns[turns.length - 1]?.kind;
   let taskLine = "请直接处理最新一条用户消息并给出回答，不要复述以上对话记录。";
   if (lastKind === "tool") taskLine = "工具执行结果已在上方给出，请基于该结果继续回答用户的问题（如还需工具可继续调用），不要编造未执行的操作。";
@@ -667,12 +671,21 @@ function resolveModelName(requested, catalog) {
   return req;
 }
 
-function errorResponseFromUpstream(status, bodyText, headers = {}) {
+function errorResponseFromUpstream(status, bodyText, headers = {}, opts = {}) {
   const rawText = String(bodyText || "");
   const isHtml = /<html|<!doctype html|cloudflare|aliyun.*captcha|<title>/i.test(rawText);
   const isWaf = /captcha|滑块|人机验证|安全验证|access denied|forbidden.*waf|challenge-platform/i.test(rawText);
   const outHeaders = { "Content-Type": "application/json" };
   const upstreamRa = headers?.get?.("retry-after");
+  // 492 is a business code, not a rate limit. The host's retryable() treats every 429 as retryable, which
+  // used to replay one long prompt at the same account until it was benched for an hour.
+  if (status === 429 && /"code"\s*:\s*492\b/.test(rawText)) {
+    outHeaders["X-Magpie-Sign-In"] = "kept";
+    if (opts.promptTooLong) {
+      return new Response(JSON.stringify({ error: { message: `Tabbit: prompt is too long for this upstream (${opts.promptChars || 0} chars); compact it or send a shorter context`, type: "invalid_request_error", code: "context_length_exceeded" } }), { status: 400, headers: outHeaders });
+    }
+    return new Response(JSON.stringify({ error: { message: `Tabbit: 上游 492 拒绝（非限流：档位额度/权限或请求超限），登录态保留：${rawText.slice(0, 120)}`, type: "permission_error", code: 492 } }), { status: 403, headers: outHeaders });
+  }
   if (status === 429) {
     outHeaders["Retry-After"] = upstreamRa || "20";
     outHeaders["X-Magpie-Sign-In"] = "kept";
@@ -1020,7 +1033,7 @@ async function openTabbitChat({ origin, cookie, model, prompt, signal }) {
       return openV1Fallback({ origin, cookie, signKey, model, prompt, signal, existingRoomId: roomId });
     }
     await cleanupRooms(origin, cookie, [roomId]);
-    return errorResponseFromUpstream(joinRes.status, txt, joinRes.headers);
+    return errorResponseFromUpstream(joinRes.status, txt, joinRes.headers, { promptTooLong: String(typeof prompt === "string" ? prompt : "").length > 20000, promptChars: String(typeof prompt === "string" ? prompt : "").length });
   }
 
   const queue = makeAsyncQueue();
@@ -1086,7 +1099,7 @@ async function openTabbitChat({ origin, cookie, model, prompt, signal }) {
     try { pump.stop(); } catch {}
     await cleanupRooms(origin, cookie, [roomId]);
     if (runsRes?.status === 404) return openV1Fallback({ origin, cookie, signKey, model, prompt, signal, existingRoomId: roomId });
-    return errorResponseFromUpstream(runsRes?.status || 502, runsText, runsRes?.headers);
+    return errorResponseFromUpstream(runsRes?.status || 502, runsText, runsRes?.headers, { promptTooLong: String(typeof prompt === "string" ? prompt : "").length > 20000, promptChars: String(typeof prompt === "string" ? prompt : "").length });
   }
   let runId = cid;
   try { runId = JSON.parse(runsText)?.run_id || cid; } catch {}
@@ -1109,8 +1122,9 @@ async function openTabbitChat({ origin, cookie, model, prompt, signal }) {
         const term = isTerminalEvent(ev);
         if (term.failed) {
           const low = String(term.detail).toLowerCase();
-          const err = new Error(/premium|membership|492/.test(low) ? "该模型为 Tabbit Pro 专属（或当前账号无会员权限）" : `Tabbit 运行失败：${String(term.detail).slice(0, 200)}`);
-          err.kind = /premium|membership|492/.test(low) ? "premium" : "run_failed";
+          const is492 = /"code"\s*:\s*492|\[492\]|code 492/.test(low);
+          const err = new Error(is492 ? `Tabbit 上游 492：${String(term.detail).slice(0, 180)}` : (/premium|membership/.test(low) ? "该模型为 Tabbit 高档位专属（或当前账号档位额度不足）" : `Tabbit 运行失败：${String(term.detail).slice(0, 200)}`));
+          err.kind = is492 ? "quota492" : /premium|membership/.test(low) ? "premium" : "run_failed";
           throw err;
         }
         if (term.terminal) return;
@@ -1170,7 +1184,7 @@ async function openV1Fallback({ origin, cookie, signKey, model, prompt, signal, 
   }).catch((e) => { throw new Error(`v1 回退请求网络失败：${e?.message || e}`); });
   if (!res.ok || !(res.headers.get("content-type") || "").includes("event-stream")) {
     const txt = await res.text().catch(() => "");
-    return errorResponseFromUpstream(res.status, txt, res.headers);
+    return errorResponseFromUpstream(res.status, txt, res.headers, { promptTooLong: String(typeof prompt === "string" ? prompt : "").length > 20000, promptChars: String(typeof prompt === "string" ? prompt : "").length });
   }
   const chunks = (async function* () {
     try {
@@ -1777,6 +1791,9 @@ export async function TabbitPlugin(_input, _options) {
                     try {
                       for await (const piece of result.chunks) { text += piece.content || ""; reasoning += piece.reasoning || ""; }
                     } catch (e) {
+                      if (e?.kind === "quota492") {
+                        return errorResponseFromUpstream(429, JSON.stringify({ code: 492, message: String(e?.message || "") }), {}, { promptTooLong: prompt.length > 18000, promptChars: prompt.length });
+                      }
                       return new Response(JSON.stringify({ error: { message: String(e?.message || e), type: "upstream_error" } }), { status: e?.kind === "premium" ? 403 : 502, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" } });
                     }
                     if (!text.trim() && !reasoning.trim()) {
@@ -1786,7 +1803,7 @@ export async function TabbitPlugin(_input, _options) {
                   })();
             } catch (e) {
               const st = Number(e?.status || 502);
-              if (st === 429 || st === 401 || st === 403) return errorResponseFromUpstream(st, String(e?.message || e), e?.headers || {});
+              if (st === 429 || st === 401 || st === 403) return errorResponseFromUpstream(st, String(e?.message || e), e?.headers || {}, { promptTooLong: String(prompt || "").length > 18000, promptChars: String(prompt || "").length });
               return new Response(JSON.stringify({ error: { message: `Tabbit 请求失败：${String(e?.message || e).slice(0, 200)}`, type: "upstream_error" } }), { status: 503, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept", "Retry-After": "10" } });
             }
           },
