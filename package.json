@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-tabbit",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "description": "Magpie provider plugin for Tabbit (pure Node/Bun built-ins, isolated Google Chrome login)",
   "type": "module",
   "main": "./index.mjs",

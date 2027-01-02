@@ -623,10 +623,23 @@ const TB_BACKEND_SYS = "你是一个纯文本大语言模型推理后端（模�
 // prompt answers 200 in 2.4 s while a 1 MB prompt fails with 429 code 492 after ~43 s).
 function messagesToPrompt(messages = [], toolOpts = null, budgetChars = 18000) {
   const { systems, turns } = tbFormatTurns(messages);
+  const total = Math.max(2000, Number(budgetChars) || 18000);
+  // the tail (tool protocol + what to do now) is part of what the upstream measures, so it is counted
+  // inside the same budget instead of being added on top of it (18000 + 2500 could exceed the 20k limit)
+  const tail = [];
+  if (toolOpts?.allowTools) tail.push(tbToolInstruction(toolOpts.allowed, toolOpts.toolChoice).slice(0, 2500));
+  const lastKind = turns[turns.length - 1]?.kind;
+  let taskLine = "请直接处理最新一条用户消息并给出回答，不要复述以上对话记录。";
+  if (lastKind === "tool") taskLine = "工具执行结果已在上方给出，请基于该结果继续回答用户的问题（如还需工具可继续调用），不要编造未执行的操作。";
+  else if (lastKind === "reminder") taskLine = "请遵循上方补充系统提醒中的约束，继续回应最近的用户请求。";
+  else if (lastKind === "assistant") taskLine = "请继续完成上述助手的回复或给出最终结果。";
+  tail.push(`【当前任务】${taskLine}`);
+  const tailText = tail.join("\n\n");
+  const budget = Math.max(1000, total - tailText.length - 8);
+
   const head = [TB_BACKEND_SYS];
   // keep the newest part of a long system prompt (identity + rules at the head, latest reminders at the tail)
   const sysText = systems.join("\n\n");
-  const budget = Math.max(2000, Number(budgetChars) || 18000);
   const sysCap = Math.floor(budget * 0.55);
   let sysShown = sysText;
   if (sysText.length > sysCap) {
@@ -647,17 +660,7 @@ function messagesToPrompt(messages = [], toolOpts = null, budgetChars = 18000) {
   }
   const parts = [...head];
   if (rendered.length) parts.push(`【多轮对话记录】\n${rendered.join("\n\n")}`);
-
-  // 把工具协议与「接下来该做什么」放在末尾，保证模型最近上下文就是格式约定与明确指令
-  const tail = [];
-  if (toolOpts?.allowTools) tail.push(tbToolInstruction(toolOpts.allowed, toolOpts.toolChoice).slice(0, 2500));
-  const lastKind = turns[turns.length - 1]?.kind;
-  let taskLine = "请直接处理最新一条用户消息并给出回答，不要复述以上对话记录。";
-  if (lastKind === "tool") taskLine = "工具执行结果已在上方给出，请基于该结果继续回答用户的问题（如还需工具可继续调用），不要编造未执行的操作。";
-  else if (lastKind === "reminder") taskLine = "请遵循上方补充系统提醒中的约束，继续回应最近的用户请求。";
-  else if (lastKind === "assistant") taskLine = "请继续完成上述助手的回复或给出最终结果。";
-  tail.push(`【当前任务】${taskLine}`);
-  parts.push(tail.join("\n\n"));
+  parts.push(tailText);
   return parts.join("\n\n");
 }
 
